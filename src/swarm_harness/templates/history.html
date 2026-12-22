@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}LLM Proxy History — Swarm Harness{% endblock %}
+
+{% block content %}
+<div class="card">
+  <div class="card-header">
+    <h2 class="card-title">Proxied LLM Transcripts &amp; KV-Cache Inspector ({{ calls|length }})</h2>
+    <form method="get" class="flex">
+      <select name="team_id" style="width:auto;">
+        <option value="">All Teams</option>
+        {% for t in teams %}
+        <option value="{{ t.id }}" {% if filter_team_id == t.id %}selected{% endif %}>{{ t.name }}</option>
+        {% endfor %}
+      </select>
+      <select name="machine_id" style="width:auto;">
+        <option value="">All Machines</option>
+        {% for m in machines %}
+        <option value="{{ m.id }}" {% if filter_machine_id == m.id %}selected{% endif %}>{{ m.label or m.hostname }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn btn-sm btn-primary">Filter</button>
+    </form>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Agent / Turn</th>
+        <th>Model &amp; Format</th>
+        <th>Prompt / Out / KV Cache</th>
+        <th>Latency</th>
+        <th>Summary</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in calls %}
+      <tr>
+        <td class="mono">#{{ c.id }}</td>
+        <td>
+          <strong>@{{ c.callsign or c.machine_id or 'hub' }}</strong>
+          <div class="mono muted" style="font-size:11px;">{{ c.turn_id or '—' }} · step {{ c.step_index }}</div>
+        </td>
+        <td class="mono" style="font-size:12px;">
+          {{ c.model }}<br />
+          <span class="badge">{{ c.format_mode }}</span>
+        </td>
+        <td class="mono" style="font-size:12px;">
+          {{ c.prompt_tokens or '—' }} / {{ c.completion_tokens or '—' }}
+          {% if c.cache_tokens is not none %}
+            <div><span class="badge badge-online">cache_n={{ c.cache_tokens }}</span></div>
+          {% endif %}
+        </td>
+        <td class="mono" style="font-size:12px;">
+          {{ '%.0f'|format(c.duration_ms) }}ms
+          {% if c.prompt_ms is not none %}
+            <div class="muted">eval {{ '%.0f'|format(c.prompt_ms) }}ms</div>
+          {% endif %}
+        </td>
+        <td style="max-width:340px;">
+          {% if c.error %}
+            <span class="badge badge-error">ERROR</span> {{ c.error[:120] }}
+          {% else %}
+            {% if c.thinking_text %}
+              <span class="badge" style="color:var(--purple);">think ({{ c.thinking_text|length }}c)</span>
+            {% endif %}
+            {% for tc in c.tool_calls %}
+              <span class="badge badge-queued">{{ tc.function.name if tc.function else 'tool' }}</span>
+            {% endfor %}
+            <div class="muted" style="font-size:12px;">{{ c.assistant_text[:120] }}</div>
+          {% endif %}
+        </td>
+        <td><button class="btn btn-sm" onclick="inspectCall({{ c.id }})">Inspect</button></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">No proxied LLM calls recorded yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div id="call-detail-card" class="card" style="display:none;">
+  <div class="card-header">
+    <h2 class="card-title" id="detail-title">Call Inspector</h2>
+    <button class="btn btn-sm" onclick="document.getElementById('call-detail-card').style.display='none'">Close</button>
+  </div>
+  <div id="detail-body"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function inspectCall(id) {
+  const c = await SwarmUI.api(`/api/history/${id}`);
+  document.getElementById("detail-title").textContent = `Call #${c.id} — @${c.callsign || c.machine_id || 'hub'} (${c.model}, ${c.format_mode})`;
+  const body = document.getElementById("detail-body");
+  body.innerHTML = `
+    <div class="flex-wrap mb-2">
+      <span class="badge">prompt: ${c.prompt_tokens ?? '—'}</span>
+      <span class="badge">completion: ${c.completion_tokens ?? '—'}</span>
+      <span class="badge badge-online">cache_n: ${c.cache_tokens ?? '—'}</span>
+      <span class="badge">duration: ${Math.round(c.duration_ms)}ms</span>
+      <span class="badge">status: ${c.status_code ?? '—'}</span>
+    </div>
+    ${c.error ? `<pre style="border-color:var(--red);">${SwarmUI.escapeHtml(c.error)}</pre>` : ''}
+    ${c.thinking_text ? `<h4>Thinking / Reasoning Trace</h4><pre>${SwarmUI.escapeHtml(c.thinking_text)}</pre>` : ''}
+    ${c.assistant_text ? `<h4>Assistant Content</h4><pre>${SwarmUI.escapeHtml(c.assistant_text)}</pre>` : ''}
+    ${c.tool_calls && c.tool_calls.length ? `<h4>Parsed Tool Calls</h4><pre>${SwarmUI.escapeHtml(JSON.stringify(c.tool_calls, null, 2))}</pre>` : ''}
+    <details><summary style="cursor:pointer; color:var(--accent);">Canonical Spoke Messages (${(c.request_messages || []).length})</summary><pre>${SwarmUI.escapeHtml(JSON.stringify(c.request_messages, null, 2))}</pre></details>
+    <details class="mt-2"><summary style="cursor:pointer; color:var(--accent);">Normalized Upstream Payload Sent to Local LLM</summary><pre>${SwarmUI.escapeHtml(JSON.stringify(c.upstream_payload, null, 2))}</pre></details>
+    <details class="mt-2"><summary style="cursor:pointer; color:var(--accent);">Raw Upstream Response JSON</summary><pre>${SwarmUI.escapeHtml(JSON.stringify(c.response_raw, null, 2))}</pre></details>
+  `;
+  const card = document.getElementById("call-detail-card");
+  card.style.display = "block";
+  card.scrollIntoView({ behavior: "smooth" });
+}
+</script>
+{% endblock %}

@@ -1,0 +1,242 @@
+{% extends "base.html" %}
+{% block title %}Machines &amp; Labor Pool — Swarm Harness{% endblock %}
+
+{% block content %}
+<div class="grid-2">
+  <!-- Pull / One-Liner Auto-Enroll -->
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">1. Pull / Auto-Enroll (One-Liner &amp; VM Templates)</h2>
+    </div>
+    {% if active_token %}
+      {% set tok = active_token.raw_token %}
+      <label>Standard Linux / Raspberry Pi / Scratch VM One-Liner</label>
+      <pre id="cmd-standard">curl -sSL "{{ hub_url }}/enroll.sh?token={{ tok }}" | sudo bash</pre>
+      <button class="btn btn-sm mb-2" onclick="SwarmUI.copyText(document.getElementById('cmd-standard').textContent)">Copy Standard One-Liner</button>
+
+      <label class="mt-2">VM Template Mode (pre-bake into golden image -> clone 10 VMs -> all auto-enroll on boot!)</label>
+      <pre id="cmd-template">curl -sSL "{{ hub_url }}/enroll.sh?token={{ tok }}&amp;template=true&amp;tags=vm-pool" | sudo bash</pre>
+      <button class="btn btn-sm" onclick="SwarmUI.copyText(document.getElementById('cmd-template').textContent)">Copy VM Template One-Liner</button>
+
+      <label class="mt-3">Run Directly Without Installing (e.g. dev testing)</label>
+      <pre id="cmd-direct">python3 &lt;(curl -sSL "{{ hub_url }}/spoke/swarm_spoke.py") --hub-url "{{ hub_url }}" --token "{{ tok }}"</pre>
+    {% else %}
+      <p class="muted">Create an enrollment token below to generate one-liner commands.</p>
+    {% endif %}
+  </div>
+
+  <!-- Push Deploy via SSH -->
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">2. Bulk Push-Deploy via SSH</h2>
+    </div>
+    <form id="ssh-deploy-form">
+      <div class="form-row">
+        <label>Target Hosts / IPs (one per line)</label>
+        <textarea name="hosts" rows="3" required placeholder="10.0.1.10&#10;10.0.1.11&#10;pi-livingroom.local"></textarea>
+      </div>
+      <div class="grid-3">
+        <div class="form-row">
+          <label>SSH User</label>
+          <input name="ssh_user" value="root" />
+        </div>
+        <div class="form-row">
+          <label>SSH Port</label>
+          <input name="ssh_port" type="number" value="22" />
+        </div>
+        <div class="form-row">
+          <label>Identity File (optional)</label>
+          <input name="identity_file" placeholder="/root/.ssh/id_ed25519" />
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="form-row">
+          <label>Tags (comma-separated)</label>
+          <input name="tags" placeholder="dotnet, debug-vm" />
+        </div>
+        <div class="form-row">
+          <label>Machine Role / Description</label>
+          <input name="description" placeholder="e.g. .NET 8 debug VM or Living Room Pi" />
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm" id="btn-ssh-deploy">Push Harness Over SSH</button>
+    </form>
+    <div id="ssh-deploy-log" class="mt-2"></div>
+  </div>
+</div>
+
+<!-- Enrolled Machines Inventory -->
+<div class="card">
+  <div class="card-header">
+    <h2 class="card-title">Enrolled Machines &amp; Unassigned Labor Pool ({{ machines|length }})</h2>
+  </div>
+  {% if machines %}
+  <table>
+    <thead>
+      <tr>
+        <th>Machine</th>
+        <th>Status</th>
+        <th>Assignment / Pool</th>
+        <th>Role / Topology Description</th>
+        <th>OS / IP / Tags</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in machines %}
+      <tr>
+        <td>
+          <strong>{{ m.label or m.hostname }}</strong>
+          <div class="mono muted" style="font-size:11px;">{{ m.hostname }} · {{ m.id }}</div>
+        </td>
+        <td><span class="badge badge-{{ m.status }}">{{ m.status }}</span></td>
+        <td>
+          {% if m.current_team_id %}
+            <a href="/teams/{{ m.current_team_id }}"><strong>{{ m.current_team_name }}</strong></a>
+            <div class="mono muted" style="font-size:11px;">@{{ m.current_callsign }}</div>
+          {% else %}
+            <span class="badge badge-online">Unassigned Pool</span>
+          {% endif %}
+        </td>
+        <td>
+          <div>{{ m.description or '—' }}</div>
+        </td>
+        <td style="font-size:12px;">
+          <div class="mono muted">{{ m.os_info }} {{ m.arch }}</div>
+          <div class="mono muted">{{ m.ip_address }}</div>
+          <div class="flex-wrap mt-2">
+            {% for t in m.tags %}<span class="badge">{{ t }}</span>{% endfor %}
+          </div>
+        </td>
+        <td>
+          <div class="flex-wrap">
+            <button class="btn btn-sm" onclick="editMachine('{{ m.id }}', '{{ m.label|e }}', '{{ m.description|e }}', '{{ m.tags|join(',')|e }}')">Edit</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteMachine('{{ m.id }}')">Delete</button>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">No machines enrolled yet. Run the one-liner above on a VM/device or push-deploy via SSH.</p>
+  {% endif %}
+</div>
+
+<!-- Enrollment Tokens -->
+<div class="card">
+  <div class="card-header">
+    <h2 class="card-title">Enrollment Tokens</h2>
+    <button class="btn btn-sm btn-primary" onclick="createToken()">+ New Pool Token</button>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Label</th>
+        <th>Token Preview</th>
+        <th>Default Tags</th>
+        <th>Uses</th>
+        <th>Status</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in tokens %}
+      <tr>
+        <td><strong>{{ t.label }}</strong></td>
+        <td class="mono">{{ t.token_preview }}</td>
+        <td>{% for tg in t.default_tags %}<span class="badge">{{ tg }}</span> {% endfor %}</td>
+        <td class="mono">{{ t.use_count }}{% if t.max_uses %}/{{ t.max_uses }}{% endif %}</td>
+        <td><span class="badge {% if t.revoked %}badge-offline{% else %}badge-online{% endif %}">{{ 'revoked' if t.revoked else 'active' }}</span></td>
+        <td>
+          {% if not t.revoked %}
+          <button class="btn btn-sm btn-danger" onclick="revokeToken('{{ t.id }}')">Revoke</button>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById("ssh-deploy-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById("btn-ssh-deploy");
+  const logEl = document.getElementById("ssh-deploy-log");
+  btn.disabled = true;
+  logEl.innerHTML = `<div class="muted">Deploying via SSH...</div>`;
+  const fd = new FormData(e.target);
+  const hosts = (fd.get("hosts") || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const tags = (fd.get("tags") || "").split(",").map(s => s.trim()).filter(Boolean);
+  try {
+    const res = await SwarmUI.api("/api/machines/deploy-ssh", {
+      method: "POST",
+      body: JSON.stringify({
+        hosts,
+        ssh_user: fd.get("ssh_user") || "root",
+        ssh_port: parseInt(fd.get("ssh_port") || "22", 10),
+        identity_file: fd.get("identity_file") || "",
+        tags,
+        description: fd.get("description") || "",
+      }),
+    });
+    logEl.innerHTML = res.results.map(r => `
+      <div class="event-item mb-2 ${r.ok ? '' : 'error'}">
+        <strong class="mono">${SwarmUI.escapeHtml(r.host)}</strong>:
+        <span class="badge ${r.ok ? 'badge-online' : 'badge-error'}">${r.ok ? 'OK' : 'FAILED'}</span>
+        ${SwarmUI.escapeHtml(r.message)}
+        ${r.stdout ? `<pre>${SwarmUI.escapeHtml(r.stdout)}</pre>` : ''}
+      </div>`).join("");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function editMachine(id, curLabel, curDesc, curTags) {
+  const label = prompt("Friendly label:", curLabel);
+  if (label === null) return;
+  const description = prompt("Machine role / smart-home topology description:", curDesc);
+  if (description === null) return;
+  const tagsRaw = prompt("Tags (comma-separated):", curTags);
+  if (tagsRaw === null) return;
+  await SwarmUI.api(`/api/machines/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      label,
+      description,
+      tags: tagsRaw.split(",").map(s => s.trim()).filter(Boolean),
+    }),
+  });
+  location.reload();
+}
+
+async function deleteMachine(id) {
+  if (!confirm("Remove this machine from the Hub?")) return;
+  await SwarmUI.api(`/api/machines/${id}`, { method: "DELETE" });
+  location.reload();
+}
+
+async function createToken() {
+  const label = prompt("Token label (e.g. Dotnet VM Pool):", "VM Pool Token");
+  if (!label) return;
+  const tagsRaw = prompt("Default tags to attach on enroll (comma-separated, optional):", "");
+  await SwarmUI.api("/api/tokens", {
+    method: "POST",
+    body: JSON.stringify({
+      label,
+      default_tags: (tagsRaw || "").split(",").map(s => s.trim()).filter(Boolean),
+    }),
+  });
+  location.reload();
+}
+
+async function revokeToken(id) {
+  if (!confirm("Revoke this enrollment token?")) return;
+  await SwarmUI.api(`/api/tokens/${id}`, { method: "DELETE" });
+  location.reload();
+}
+</script>
+{% endblock %}

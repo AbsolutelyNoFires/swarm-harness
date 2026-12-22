@@ -1,0 +1,309 @@
+{% extends "base.html" %}
+{% block title %}{{ team.name }} — Swarm Workspace{% endblock %}
+
+{% block content %}
+<div class="card">
+  <div class="card-header">
+    <div>
+      <div class="flex">
+        <h1 class="card-title" style="font-size:18px;">{{ team.name }}</h1>
+        <span id="team-status-badge" class="badge badge-{{ team.status }}">{{ team.status }}</span>
+        <span class="badge">{{ team.mode }}</span>
+      </div>
+      <div class="muted mt-2" id="team-goal-display">{{ team.goal or '(no mission set)' }}</div>
+    </div>
+    <div class="flex-wrap">
+      <button class="btn btn-success btn-sm" onclick="teamAction('start')">Start / Go</button>
+      <button class="btn btn-warn btn-sm" onclick="teamAction('pause')">Pause</button>
+      <button class="btn btn-danger btn-sm" onclick="dissolveTeam()">Dissolve -> Pool</button>
+      <a class="btn btn-sm" href="/api/teams/{{ team.id }}/transcript" target="_blank">Export Transcript</a>
+      <a class="btn btn-sm" href="/history?team_id={{ team.id }}">LLM Logs</a>
+    </div>
+  </div>
+</div>
+
+<div class="workspace-grid">
+  <!-- LEFT: Team Roster & Topology -->
+  <div>
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Team Roster &amp; Topology</h2>
+        <span class="badge">{{ assignments|length }}</span>
+      </div>
+      <div id="roster-list">
+        {% for a in assignments %}
+        <div class="roster-card" data-assignment-id="{{ a.id }}">
+          <div class="flex" style="justify-content:space-between;">
+            <strong>@{{ a.callsign }}</strong>
+            <span class="badge badge-{{ a.agent_state }}" id="state-{{ a.id }}">{{ a.agent_state }}</span>
+          </div>
+          <div style="font-size:12px;" class="mt-2">
+            <div>{{ a.personality_name }} <span class="muted">({{ a.personality_role }})</span></div>
+            <div class="mono muted">host: {{ a.machine_label or a.machine_hostname }} [<span class="badge badge-{{ a.machine_status }}">{{ a.machine_status }}</span>]</div>
+            {% if a.machine_description %}<div class="muted">{{ a.machine_description }}</div>{% endif %}
+          </div>
+          <div class="flex-wrap mt-2">
+            <button class="btn btn-sm" onclick="nudgeAgent('{{ a.id }}', '{{ a.callsign }}')">Nudge</button>
+            <button class="btn btn-sm" onclick="mentionAgent('{{ a.callsign }}')">@Mention</button>
+            <button class="btn btn-sm btn-danger" onclick="unassignAgent('{{ a.id }}')">Unassign</button>
+          </div>
+        </div>
+        {% else %}
+        <p class="muted">No machines assigned yet. Pull one from the Labor Pool below.</p>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Assign From Labor Pool</h2>
+      </div>
+      {% if available_machines %}
+      <form id="assign-form">
+        <div class="form-row">
+          <label>Unassigned Machine</label>
+          <select name="machine_id" required>
+            {% for m in available_machines %}
+            <option value="{{ m.id }}">{{ m.label or m.hostname }} ({{ m.status }}) {% if m.tags %}[{{ m.tags|join(', ') }}]{% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Personality</label>
+          <select name="personality_id" required>
+            {% for p in personalities %}
+            <option value="{{ p.id }}">{{ p.name }} — {{ p.role_title }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Callsign (optional, auto-generated if blank)</label>
+          <input name="callsign" placeholder="e.g. debugger-1 or living-room" />
+        </div>
+        <div class="form-row">
+          <label>Assignment Note (optional)</label>
+          <input name="local_note" placeholder="e.g. Focus on repro under .NET 8" />
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Assign to Team</button>
+      </form>
+      {% else %}
+      <p class="muted">No unassigned machines in the Labor Pool. <a href="/machines">Enroll a machine</a> first.</p>
+      {% endif %}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Shared Team Memories</h2>
+      </div>
+      <div id="team-memories-list">
+        {% for mem in team_memories %}
+        <div class="event-item mb-2">
+          <strong class="mono">{{ mem.key }}</strong>: {{ mem.value }}
+        </div>
+        {% else %}
+        <p class="muted" style="font-size:12px;">Agents can store shared team knowledge via `memory(scope="team")`.</p>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <!-- CENTER: <swarm> Chat Channel -->
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">&lt;swarm&gt; Team Chat Channel</h2>
+      <span class="muted" style="font-size:12px;">Use @callsign to direct/wake an agent</span>
+    </div>
+    <div class="chat-feed" id="chat-feed">
+      {% for msg in chats %}
+      <div class="chat-msg {{ msg.sender_type }}">
+        <div class="chat-meta">
+          <strong>{% if msg.sender_type != 'system' %}@{% endif %}{{ msg.sender_name }} <span class="badge">{{ msg.sender_type }}</span></strong>
+          <span class="mono">#{{ msg.team_seq }}</span>
+        </div>
+        <div style="white-space:pre-wrap;">{{ msg.content }}</div>
+      </div>
+      {% else %}
+      <p class="muted" id="chat-empty-hint">Channel is quiet. Click "Start / Go" or post an operator directive below.</p>
+      {% endfor %}
+    </div>
+
+    <form id="chat-form" class="mt-3">
+      <div class="flex">
+        <input id="chat-input" name="content" required placeholder="Message team as @operator (e.g. @debugger-1 check /var/log/syslog)..." autocomplete="off" />
+        <button type="submit" class="btn btn-primary">Send</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- RIGHT: Live Bash / Tool / Thinking Activity Stream -->
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Live Machine Activity &amp; Thinking</h2>
+      <span class="muted" style="font-size:12px;">bash · memory · thinking</span>
+    </div>
+    <div class="activity-feed" id="activity-feed">
+      {% for ev in events %}
+      <div class="event-item {% if 'bash' in ev.event_type %}bash{% elif ev.event_type == 'error' %}error{% endif %}">
+        <div class="flex" style="justify-content:space-between;">
+          <span class="badge">{{ ev.event_type }}</span>
+          <span class="mono muted">{{ ev.payload.callsign or ev.machine_id }}</span>
+        </div>
+        {% if ev.event_type == 'bash_call' %}
+          <pre>$ {{ ev.payload.command }}</pre>
+        {% elif ev.event_type == 'bash_result' %}
+          <div class="mono muted">exit={{ ev.payload.exit_code }} ({{ ev.payload.duration_ms }}ms)</div>
+          {% if ev.payload.stdout %}<pre>{{ ev.payload.stdout[:800] }}</pre>{% endif %}
+          {% if ev.payload.stderr %}<pre style="border-color:var(--red);">{{ ev.payload.stderr[:400] }}</pre>{% endif %}
+        {% else %}
+          <pre>{{ ev.payload | tojson }}</pre>
+        {% endif %}
+      </div>
+      {% else %}
+      <p class="muted" id="activity-empty-hint">Live bash commands, outputs, memory edits, and thinking traces will stream here.</p>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const TEAM_ID = "{{ team.id }}";
+window.__SWARM_CUSTOM_SSE = true;
+
+function scrollToBottom(id) {
+  const el = document.getElementById(id);
+  if (el) el.scrollTop = el.scrollHeight;
+}
+scrollToBottom("chat-feed");
+scrollToBottom("activity-feed");
+
+function appendChatMessage(msg) {
+  if (msg.team_id !== TEAM_ID) return;
+  const empty = document.getElementById("chat-empty-hint");
+  if (empty) empty.remove();
+  const feed = document.getElementById("chat-feed");
+  const div = document.createElement("div");
+  div.className = `chat-msg ${SwarmUI.escapeHtml(msg.sender_type)}`;
+  const prefix = msg.sender_type === "system" ? "" : "@";
+  div.innerHTML = `
+    <div class="chat-meta">
+      <strong>${prefix}${SwarmUI.escapeHtml(msg.sender_name)} <span class="badge">${SwarmUI.escapeHtml(msg.sender_type)}</span></strong>
+      <span class="mono">#${msg.team_seq}</span>
+    </div>
+    <div style="white-space:pre-wrap;">${SwarmUI.escapeHtml(msg.content)}</div>`;
+  feed.appendChild(div);
+  scrollToBottom("chat-feed");
+}
+
+function appendActivity(html, cls = "") {
+  const empty = document.getElementById("activity-empty-hint");
+  if (empty) empty.remove();
+  const feed = document.getElementById("activity-feed");
+  const div = document.createElement("div");
+  div.className = `event-item ${cls}`;
+  div.innerHTML = html;
+  feed.appendChild(div);
+  scrollToBottom("activity-feed");
+}
+
+SwarmUI.connectSSE({
+  chat_message: appendChatMessage,
+  assignment_state: (d) => {
+    if (d.team_id !== TEAM_ID) return;
+    const badge = document.getElementById(`state-${d.assignment_id}`);
+    if (badge) {
+      badge.className = `badge badge-${d.agent_state}`;
+      badge.textContent = d.agent_state;
+    }
+  },
+  team_status: (d) => {
+    if (d.team_id !== TEAM_ID) return;
+    const b = document.getElementById("team-status-badge");
+    if (b) {
+      b.className = `badge badge-${d.status}`;
+      b.textContent = d.status;
+    }
+  },
+  agent_event: (ev) => {
+    if (ev.team_id !== TEAM_ID) return;
+    const p = ev.payload || {};
+    const who = SwarmUI.escapeHtml(p.callsign || ev.machine_id);
+    if (ev.event_type === "bash_call") {
+      appendActivity(`<div class="flex" style="justify-content:space-between;"><span class="badge">bash_call</span><span class="mono muted">${who}</span></div><pre>$ ${SwarmUI.escapeHtml(p.command)}</pre>`, "bash");
+    } else if (ev.event_type === "bash_result") {
+      let body = `<div class="flex" style="justify-content:space-between;"><span class="badge">bash_result</span><span class="mono muted">exit=${p.exit_code} (${p.duration_ms}ms)</span></div>`;
+      if (p.stdout) body += `<pre>${SwarmUI.escapeHtml(p.stdout.slice(0, 800))}</pre>`;
+      if (p.stderr) body += `<pre style="border-color:var(--red);">${SwarmUI.escapeHtml(p.stderr.slice(0, 400))}</pre>`;
+      appendActivity(body, "bash");
+    } else {
+      appendActivity(`<div class="flex" style="justify-content:space-between;"><span class="badge">${SwarmUI.escapeHtml(ev.event_type)}</span><span class="mono muted">${who}</span></div><pre>${SwarmUI.escapeHtml(JSON.stringify(p))}</pre>`, ev.event_type === "error" ? "error" : "");
+    }
+  },
+  llm_call: (c) => {
+    if (c.team_id !== TEAM_ID) return;
+    if (c.thinking_preview) {
+      appendActivity(`<div class="flex" style="justify-content:space-between;"><span class="badge">thinking #${c.id}</span><span class="mono muted">@${SwarmUI.escapeHtml(c.callsign || c.machine_id)} · ${c.duration_ms}ms</span></div><pre>${SwarmUI.escapeHtml(c.thinking_preview)}</pre>`, "thinking");
+    }
+  },
+});
+
+async function teamAction(act) {
+  await SwarmUI.api(`/api/teams/${TEAM_ID}/${act}`, { method: "POST" });
+  SwarmUI.showToast(`Team ${act} requested`);
+}
+
+async function dissolveTeam() {
+  if (!confirm("Dissolve team and return all machines to the unassigned labor pool?")) return;
+  await SwarmUI.api(`/api/teams/${TEAM_ID}/dissolve`, { method: "POST" });
+  SwarmUI.showToast("Team dissolved");
+  setTimeout(() => location.reload(), 400);
+}
+
+async function nudgeAgent(asgId, callsign) {
+  await SwarmUI.api(`/api/assignments/${asgId}/nudge`, { method: "POST", body: JSON.stringify({}) });
+  SwarmUI.showToast(`Nudged @${callsign}`);
+}
+
+function mentionAgent(callsign) {
+  const inp = document.getElementById("chat-input");
+  inp.value = `@${callsign} ` + inp.value;
+  inp.focus();
+}
+
+async function unassignAgent(asgId) {
+  await SwarmUI.api(`/api/assignments/${asgId}`, { method: "DELETE" });
+  location.reload();
+}
+
+const assignForm = document.getElementById("assign-form");
+if (assignForm) {
+  assignForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await SwarmUI.api(`/api/teams/${TEAM_ID}/assignments`, {
+      method: "POST",
+      body: JSON.stringify({
+        machine_id: fd.get("machine_id"),
+        personality_id: fd.get("personality_id"),
+        callsign: fd.get("callsign"),
+        local_note: fd.get("local_note"),
+      }),
+    });
+    location.reload();
+  });
+}
+
+document.getElementById("chat-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("chat-input");
+  const content = inp.value.trim();
+  if (!content) return;
+  inp.value = "";
+  await SwarmUI.api(`/api/teams/${TEAM_ID}/chat`, {
+    method: "POST",
+    body: JSON.stringify({ content, sender_name: "operator" }),
+  });
+});
+</script>
+{% endblock %}

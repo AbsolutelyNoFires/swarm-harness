@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}Configuration — Swarm Harness{% endblock %}
+
+{% block content %}
+<div class="grid-2">
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Upstream Local / Remote LLM Configuration</h2>
+      <div class="flex">
+        <button class="btn btn-sm" onclick="discoverModels()">Discover Models</button>
+        <button class="btn btn-sm btn-primary" onclick="testLlm()">Test Connection</button>
+      </div>
+    </div>
+
+    <form id="config-form">
+      <div class="form-row">
+        <label>OpenAI-Compatible Base URL</label>
+        <input name="llm_base_url" value="{{ cfg.llm_base_url }}" required />
+      </div>
+      <div class="grid-2">
+        <div class="form-row">
+          <label>Model ID (leave blank for server default)</label>
+          <input name="llm_model" id="cfg-llm-model" value="{{ cfg.llm_model }}" list="discovered-models" placeholder="e.g. gemma-3 or SmolLM3" />
+          <datalist id="discovered-models"></datalist>
+        </div>
+        <div class="form-row">
+          <label>API Key (optional for local llama.cpp)</label>
+          <input name="llm_api_key" type="password" value="{{ cfg.llm_api_key }}" />
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="form-row">
+          <label>Chat Format Mode</label>
+          <select name="llm_format_mode">
+            <option value="auto" {% if cfg.llm_format_mode == 'auto' %}selected{% endif %}>auto (detects gemma_strict / qwen / standard)</option>
+            <option value="gemma_strict" {% if cfg.llm_format_mode == 'gemma_strict' %}selected{% endif %}>gemma_strict (folds system, strict alternation)</option>
+            <option value="standard" {% if cfg.llm_format_mode == 'standard' %}selected{% endif %}>standard (SmolLM / OpenAI native)</option>
+            <option value="qwen" {% if cfg.llm_format_mode == 'qwen' %}selected{% endif %}>qwen</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Tool Calling Mode</label>
+          <select name="llm_tool_mode">
+            <option value="auto" {% if cfg.llm_tool_mode == 'auto' %}selected{% endif %}>auto (native + JSON fallback)</option>
+            <option value="json_prompt" {% if cfg.llm_tool_mode == 'json_prompt' %}selected{% endif %}>json_prompt (best for Gemma / strict templates)</option>
+            <option value="native" {% if cfg.llm_tool_mode == 'native' %}selected{% endif %}>native (OpenAI tools param only)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid-4">
+        <div class="form-row">
+          <label>Temperature</label>
+          <input name="temperature" type="number" step="0.05" value="{{ cfg.temperature }}" />
+        </div>
+        <div class="form-row">
+          <label>Max Output Tokens</label>
+          <input name="max_tokens" type="number" value="{{ cfg.max_tokens }}" />
+        </div>
+        <div class="form-row">
+          <label>Context Window</label>
+          <input name="context_window" type="number" value="{{ cfg.context_window }}" />
+        </div>
+        <div class="form-row">
+          <label>Compact At Ratio</label>
+          <input name="compaction_threshold" type="number" step="0.05" value="{{ cfg.compaction_threshold }}" />
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="form-row">
+          <label>LLM Timeout (sec — long GPU crunch)</label>
+          <input name="llm_timeout_seconds" type="number" value="{{ cfg.llm_timeout_seconds|int }}" />
+        </div>
+        <div class="form-row">
+          <label>Max Concurrent LLM Calls (1 = sequential GPU)</label>
+          <input name="max_concurrent_llm" type="number" min="1" value="{{ cfg.max_concurrent_llm }}" />
+        </div>
+        <div class="form-row">
+          <label>Idle Lease Yield (sec)</label>
+          <input name="lease_idle_yield_seconds" type="number" value="{{ cfg.lease_idle_yield_seconds|int }}" />
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="form-row">
+          <label>Max Tool Steps / Turn</label>
+          <input name="max_steps_per_turn" type="number" value="{{ cfg.max_steps_per_turn }}" />
+        </div>
+        <div class="form-row">
+          <label>Max Auto-Replies Without Tool</label>
+          <input name="max_auto_replies_without_tool" type="number" value="{{ cfg.max_auto_replies_without_tool }}" />
+        </div>
+        <div class="form-row">
+          <label>Public Hub URL Override (optional)</label>
+          <input name="public_hub_url" value="{{ cfg.public_hub_url }}" placeholder="e.g. http://hub.lan:8780" />
+        </div>
+      </div>
+
+      <div class="flex-wrap mb-2">
+        <label class="flex" style="width:auto; color:var(--text);">
+          <input type="checkbox" name="disable_thinking" style="width:auto;" {% if cfg.disable_thinking %}checked{% endif %} />
+          Prepend /no_think (for Qwen/SmolLM thinking models)
+        </label>
+        <label class="flex" style="width:auto; color:var(--text);">
+          <input type="checkbox" name="auto_post_plain_reply" style="width:auto;" {% if cfg.auto_post_plain_reply %}checked{% endif %} />
+          Auto-post plain text assistant replies to &lt;swarm&gt; chat
+        </label>
+      </div>
+
+      <button type="submit" class="btn btn-primary mt-2">Save Configuration</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Diagnostics &amp; Connection Test</h2>
+    </div>
+    <div id="test-output" class="muted">
+      Click <strong>Discover Models</strong> or <strong>Test Connection</strong> to verify connectivity to <code>{{ cfg.llm_base_url }}</code>.
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function collectConfig() {
+  const form = document.getElementById("config-form");
+  const fd = new FormData(form);
+  return {
+    llm_base_url: fd.get("llm_base_url"),
+    llm_api_key: fd.get("llm_api_key") || "",
+    llm_model: fd.get("llm_model") || "",
+    llm_format_mode: fd.get("llm_format_mode"),
+    llm_tool_mode: fd.get("llm_tool_mode"),
+    temperature: parseFloat(fd.get("temperature")),
+    max_tokens: parseInt(fd.get("max_tokens"), 10),
+    context_window: parseInt(fd.get("context_window"), 10),
+    compaction_threshold: parseFloat(fd.get("compaction_threshold")),
+    llm_timeout_seconds: parseFloat(fd.get("llm_timeout_seconds")),
+    max_concurrent_llm: parseInt(fd.get("max_concurrent_llm"), 10),
+    lease_idle_yield_seconds: parseFloat(fd.get("lease_idle_yield_seconds")),
+    max_steps_per_turn: parseInt(fd.get("max_steps_per_turn"), 10),
+    max_auto_replies_without_tool: parseInt(fd.get("max_auto_replies_without_tool"), 10),
+    public_hub_url: fd.get("public_hub_url") || "",
+    disable_thinking: form.querySelector("[name=disable_thinking]").checked,
+    auto_post_plain_reply: form.querySelector("[name=auto_post_plain_reply]").checked,
+    global_paused: document.getElementById("btn-global-pause")?.dataset.paused === "1",
+  };
+}
+
+document.getElementById("config-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await SwarmUI.api("/api/config", {
+    method: "PUT",
+    body: JSON.stringify(collectConfig()),
+  });
+  SwarmUI.showToast("Configuration saved");
+});
+
+async function discoverModels() {
+  const out = document.getElementById("test-output");
+  out.innerHTML = "Discovering models...";
+  const res = await SwarmUI.api("/api/config/models");
+  const dl = document.getElementById("discovered-models");
+  dl.innerHTML = (res.models || []).map(m => `<option value="${SwarmUI.escapeHtml(m)}"></option>`).join("");
+  if (res.ok && res.models.length) {
+    out.innerHTML = `<span class="badge badge-online">OK</span> Discovered ${res.models.length} model(s):<pre>${SwarmUI.escapeHtml(res.models.join("\n"))}</pre>`;
+    const inp = document.getElementById("cfg-llm-model");
+    if (!inp.value) inp.value = res.models[0];
+  } else {
+    out.innerHTML = `<span class="badge badge-error">ERROR</span> ${SwarmUI.escapeHtml(res.error || "No models found")}`;
+  }
+}
+
+async function testLlm() {
+  const out = document.getElementById("test-output");
+  out.innerHTML = "Testing upstream LLM (may take a moment if GPU is cold)...";
+  const res = await SwarmUI.api("/api/config/test-llm", {
+    method: "POST",
+    body: JSON.stringify(collectConfig()),
+  });
+  if (res.ok) {
+    out.innerHTML = `
+      <div><span class="badge badge-online">CONNECTED</span> Model: <code>${SwarmUI.escapeHtml(res.model_used)}</code> · ${Math.round(res.duration_ms)}ms</div>
+      <pre>Reply: ${SwarmUI.escapeHtml(res.reply)}</pre>
+      ${res.thinking ? `<pre>Thinking: ${SwarmUI.escapeHtml(res.thinking)}</pre>` : ''}
+      <div class="muted mono">Models: ${SwarmUI.escapeHtml((res.models || []).join(", "))} · Log #${res.call_id}</div>`;
+  } else {
+    out.innerHTML = `<span class="badge badge-error">FAILED</span><pre>${SwarmUI.escapeHtml(res.error)}</pre>`;
+  }
+}
+</script>
+{% endblock %}

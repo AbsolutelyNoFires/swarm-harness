@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}Swarm Harness Hub{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="flex">
+      <a href="/" class="brand">
+        <span class="brand-dot"></span>
+        <span>Swarm Harness</span>
+      </a>
+      <nav class="nav">
+        <a href="/" class="{% if active_nav == 'dashboard' %}active{% endif %}">Teams</a>
+        <a href="/machines" class="{% if active_nav == 'machines' %}active{% endif %}">Machines &amp; Pool</a>
+        <a href="/personalities" class="{% if active_nav == 'personalities' %}active{% endif %}">Personalities</a>
+        <a href="/history" class="{% if active_nav == 'history' %}active{% endif %}">LLM History</a>
+        <a href="/config" class="{% if active_nav == 'config' %}active{% endif %}">Config</a>
+      </nav>
+    </div>
+
+    <div class="gpu-bar">
+      <span id="gpu-bar-label">
+        {% if gpu_status.global_paused %}
+          <span class="badge badge-paused">PAUSED</span>
+        {% elif gpu_status.active_leases %}
+          <span class="badge badge-crunching">ACTIVE</span> @{{ gpu_status.active_leases[0].callsign or gpu_status.active_leases[0].machine_id }}
+        {% else %}
+          <span class="badge badge-online">GPU IDLE</span> · Q:{{ gpu_status.waiting_queue|length }}
+        {% endif %}
+      </span>
+      <span id="gpu-bar-kv" class="muted mono">
+        {% if gpu_status.last_cache_hit_pct is not none %}
+          KV hit: {{ gpu_status.last_cache_hit_pct }}% ({{ gpu_status.last_cache_tokens }}/{{ gpu_status.last_prompt_tokens }})
+        {% else %}
+          {{ cfg.llm_base_url }}
+        {% endif %}
+      </span>
+      <button id="btn-global-pause" class="btn btn-sm {% if cfg.global_paused %}btn-success{% else %}btn-warn{% endif %}" data-paused="{{ '1' if cfg.global_paused else '0' }}">
+        {{ 'Resume All' if cfg.global_paused else 'Pause All' }}
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+
+  <script src="/static/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

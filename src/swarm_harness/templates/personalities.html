@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+{% block title %}Personalities &amp; Memories — Swarm Harness{% endblock %}
+
+{% block content %}
+<div class="grid-2">
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Portable Personalities ({{ personalities|length }})</h2>
+      <button class="btn btn-sm" onclick="importPersonality()">Import JSON</button>
+    </div>
+
+    {% for p in personalities %}
+    <div class="roster-card">
+      <div class="flex" style="justify-content:space-between;">
+        <div>
+          <strong>{{ p.name }}</strong>
+          {% if p.role_title %}<span class="muted"> — {{ p.role_title }}</span>{% endif %}
+        </div>
+        <div class="flex-wrap">
+          <a class="btn btn-sm" href="/api/personalities/{{ p.id }}/export" target="_blank">Export</a>
+          <button class="btn btn-sm btn-danger" onclick="deletePersonality('{{ p.id }}', '{{ p.name|e }}')">Delete</button>
+        </div>
+      </div>
+      <div class="muted mt-2" style="font-size:12px; white-space:pre-wrap;">{{ p.system_prompt[:280] }}{% if p.system_prompt|length > 280 %}…{% endif %}</div>
+      {% if p.skills %}
+        <div class="flex-wrap mt-2">
+          {% for sk in p.skills %}
+            <span class="badge badge-queued">skill: {{ sk.name }}</span>
+          {% endfor %}
+        </div>
+      {% endif %}
+      {% if p.tags %}
+        <div class="flex-wrap mt-2">
+          {% for t in p.tags %}<span class="badge">{{ t }}</span>{% endfor %}
+        </div>
+      {% endif %}
+
+      <details class="mt-2">
+        <summary style="cursor:pointer; color:var(--accent); font-size:12px;">
+          Persistent Memories ({{ mem_map[p.id]|length }}) — survives VM destruction
+        </summary>
+        <div class="mt-2">
+          {% for mem in mem_map[p.id] %}
+          <div class="event-item mb-2 flex" style="justify-content:space-between;">
+            <div><strong class="mono">{{ mem.key }}</strong>: {{ mem.value }}</div>
+            <button class="btn btn-sm btn-danger" onclick="deleteMemory('{{ mem.id }}')">x</button>
+          </div>
+          {% else %}
+          <div class="muted" style="font-size:12px;">No saved memories yet.</div>
+          {% endfor %}
+          <form class="flex mt-2" onsubmit="addMemory(event, '{{ p.id }}')">
+            <input name="key" required placeholder="memory key" style="max-width:160px;" />
+            <input name="value" required placeholder="memory value" />
+            <button type="submit" class="btn btn-sm btn-primary">Save</button>
+          </form>
+        </div>
+      </details>
+    </div>
+    {% endfor %}
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Create Personality</h2>
+    </div>
+    <form id="create-personality-form">
+      <div class="form-row">
+        <label>Name</label>
+        <input name="name" required placeholder="e.g. .NET Core Debugger" />
+      </div>
+      <div class="form-row">
+        <label>Role Title</label>
+        <input name="role_title" placeholder="e.g. Crash Dump & IL Specialist" />
+      </div>
+      <div class="form-row">
+        <label>System Prompt</label>
+        <textarea name="system_prompt" rows="7" required placeholder="You are a ..."></textarea>
+      </div>
+      <div class="form-row">
+        <label>Skill Name (optional)</label>
+        <input name="skill_name" placeholder="e.g. Dotnet Dump Triage" />
+      </div>
+      <div class="form-row">
+        <label>Skill Instructions (optional Markdown)</label>
+        <textarea name="skill_content" rows="4" placeholder="- Run dotnet-dump collect ..."></textarea>
+      </div>
+      <div class="form-row">
+        <label>Tags (comma-separated)</label>
+        <input name="tags" placeholder="dotnet, debugging, linux" />
+      </div>
+      <button type="submit" class="btn btn-primary">Create Personality</button>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById("create-personality-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const skills = [];
+  const skName = (fd.get("skill_name") || "").trim();
+  const skContent = (fd.get("skill_content") || "").trim();
+  if (skName || skContent) {
+    skills.push({ name: skName || "Skill", content: skContent });
+  }
+  const tags = (fd.get("tags") || "").split(",").map(s => s.trim()).filter(Boolean);
+  await SwarmUI.api("/api/personalities", {
+    method: "POST",
+    body: JSON.stringify({
+      name: fd.get("name"),
+      role_title: fd.get("role_title"),
+      system_prompt: fd.get("system_prompt"),
+      skills,
+      tags,
+    }),
+  });
+  location.reload();
+});
+
+async function deletePersonality(id, name) {
+  if (!confirm(`Delete personality "${name}" and its memories?`)) return;
+  await SwarmUI.api(`/api/personalities/${id}`, { method: "DELETE" });
+  location.reload();
+}
+
+async function addMemory(e, ownerId) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  await SwarmUI.api("/api/memories", {
+    method: "POST",
+    body: JSON.stringify({
+      scope: "personality",
+      owner_id: ownerId,
+      key: fd.get("key"),
+      value: fd.get("value"),
+    }),
+  });
+  location.reload();
+}
+
+async function deleteMemory(memId) {
+  await SwarmUI.api(`/api/memories/${memId}`, { method: "DELETE" });
+  location.reload();
+}
+
+async function importPersonality() {
+  const raw = prompt("Paste exported Personality JSON bundle:");
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    await SwarmUI.api("/api/personalities/import", {
+      method: "POST",
+      body: JSON.stringify(parsed),
+    });
+    location.reload();
+  } catch (err) {
+    SwarmUI.showToast("Invalid JSON: " + err.message, true);
+  }
+}
+</script>
+{% endblock %}

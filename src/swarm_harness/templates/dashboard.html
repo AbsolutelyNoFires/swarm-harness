@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+{% block title %}Command Center — Swarm Harness{% endblock %}
+
+{% block content %}
+<div class="grid-4 mb-2">
+  <div class="card">
+    <div class="stat-label">Unassigned Labor Pool</div>
+    <div class="stat-value" style="color: var(--green);">{{ pool_online|length }}</div>
+    <div class="muted">online machines ready</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Assigned &amp; Online</div>
+    <div class="stat-value" style="color: var(--amber);">{{ assigned_online|length }}</div>
+    <div class="muted">of {{ machines|length }} total enrolled</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Teams</div>
+    <div class="stat-value">{{ teams|length }}</div>
+    <div class="muted">missions &amp; persistent groups</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Personalities</div>
+    <div class="stat-value">{{ personalities|length }}</div>
+    <div class="muted">portable across VMs</div>
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Teams &amp; Swarm Missions</h2>
+      <a href="/machines" class="btn btn-sm">+ Enroll Machines</a>
+    </div>
+    {% if teams %}
+      <table>
+        <thead>
+          <tr>
+            <th>Team</th>
+            <th>Mode</th>
+            <th>Status</th>
+            <th>Members</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t in teams %}
+          <tr>
+            <td>
+              <strong><a href="/teams/{{ t.id }}">{{ t.name }}</a></strong>
+              <div class="muted" style="font-size:12px;">{{ t.goal[:110] }}{% if t.goal|length > 110 %}…{% endif %}</div>
+            </td>
+            <td><span class="badge">{{ t.mode }}</span></td>
+            <td><span class="badge badge-{{ t.status }}">{{ t.status }}</span></td>
+            <td class="mono">{{ t.online_member_count }}/{{ t.member_count }}</td>
+            <td><a href="/teams/{{ t.id }}" class="btn btn-sm btn-primary">Open</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="muted">No teams yet. Create your first mission or persistent smart-home group on the right.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Create New Team</h2>
+    </div>
+    <form id="create-team-form">
+      <div class="form-row">
+        <label>Team Name</label>
+        <input name="name" required placeholder="e.g. ISSUE-1234 .NET Debug Swarm or Smart Home" />
+      </div>
+      <div class="form-row">
+        <label>Mode</label>
+        <select name="mode">
+          <option value="mission">mission — disposable VM swarm task (dissolve back to pool when done)</option>
+          <option value="persistent">persistent — long-lived single VM or smart-home fleet</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>Mission / Broad Goal</label>
+        <textarea name="goal" rows="4" placeholder="e.g. Debug and reproduce ISSUE-1234 across the .NET debug VMs, isolate the root cause, and document a verified fix in team chat."></textarea>
+      </div>
+      <button type="submit" class="btn btn-primary">Create Team &amp; Compose Roster</button>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <h2 class="card-title">Recent Proxied LLM Calls</h2>
+    <a href="/history" class="btn btn-sm">Inspect Full History</a>
+  </div>
+  {% if recent_calls %}
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Agent</th>
+        <th>Step</th>
+        <th>Model / Mode</th>
+        <th>Tokens (KV Cache)</th>
+        <th>Duration</th>
+        <th>Tools / Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in recent_calls %}
+      <tr>
+        <td class="mono">#{{ c.id }}</td>
+        <td><strong>@{{ c.callsign or c.machine_id or 'hub' }}</strong></td>
+        <td class="mono">{{ c.step_index }}</td>
+        <td class="mono">{{ c.model }} <span class="badge">{{ c.format_mode }}</span></td>
+        <td class="mono">
+          {{ c.prompt_tokens or '—' }} in / {{ c.completion_tokens or '—' }} out
+          {% if c.cache_tokens is not none %}
+            <span class="badge badge-online">cache {{ c.cache_tokens }}</span>
+          {% endif %}
+        </td>
+        <td class="mono">{{ '%.0f'|format(c.duration_ms) }}ms</td>
+        <td>
+          {% if c.error %}
+            <span class="badge badge-error">ERR</span>
+          {% elif c.tool_calls %}
+            {% for tc in c.tool_calls %}
+              <span class="badge badge-queued">{{ tc.function.name if tc.function else 'tool' }}</span>
+            {% endfor %}
+          {% else %}
+            <span class="badge">text</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">No LLM calls recorded yet.</p>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById("create-team-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const created = await SwarmUI.api("/api/teams", {
+    method: "POST",
+    body: JSON.stringify({
+      name: fd.get("name"),
+      mode: fd.get("mode"),
+      goal: fd.get("goal"),
+    }),
+  });
+  window.location.href = `/teams/${created.id}`;
+});
+</script>
+{% endblock %}
