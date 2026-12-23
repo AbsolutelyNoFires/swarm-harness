@@ -96,6 +96,10 @@ class HubManager:
         members = await self.db.list_team_assignments(team.id, active_only=True)
         agent_mems = await self.db.list_memories("personality", pers.id)
         team_mems = await self.db.list_memories("team", team.id)
+        all_machines = await self.db.list_machines()
+        mach_labels = {
+            m.id: (m.label or m.hostname or m.id) for m in all_machines
+        }
         chats = await self.db.list_chat_messages(team.id, limit=100)
         cfg = await self.db.get_config()
 
@@ -116,6 +120,15 @@ class HubManager:
             for m in members
         ]
 
+        def _fmt_mem(m: Any) -> dict[str, Any]:
+            item: dict[str, Any] = {"key": m.key, "value": m.value}
+            if m.updated_by_machine_id:
+                item["updated_by_machine_id"] = m.updated_by_machine_id
+                item["updated_by_machine_label"] = mach_labels.get(
+                    m.updated_by_machine_id, m.updated_by_machine_id
+                )
+            return item
+
         return {
             "assignment": asg.model_dump(),
             "team": team.model_dump(),
@@ -123,8 +136,8 @@ class HubManager:
             "machine": mach.model_dump(),
             "topology": topology,
             "memories": {
-                "agent": [{"key": m.key, "value": m.value} for m in agent_mems],
-                "team": [{"key": m.key, "value": m.value} for m in team_mems],
+                "agent": [_fmt_mem(m) for m in agent_mems],
+                "team": [_fmt_mem(m) for m in team_mems],
             },
             "chat_history": [c.model_dump() for c in chats],
             "runtime_config": {

@@ -49,7 +49,7 @@ async def test_db_seeds_and_personality_memory_portability(tmp_path):
         asg1 = await db.create_assignment(
             team_id=team.id, machine_id=m1.id, personality_id=pers.id
         )
-        assert asg1.callsign == "dotnet-repro-speci"
+        assert asg1.callsign == "dotnet-repro-specialist"
         await db.upsert_memory(
             "personality", pers.id, "repro_flag", "--gc-stress", updated_by_machine_id=m1.id
         )
@@ -122,5 +122,38 @@ async def test_chat_team_seq_and_transcript_export(tmp_path):
         assert "Hello A1" in md
         assert "Ack A2" in md
         assert "Hello B1" not in md
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_callsign_word_boundary_and_machine_suffix_on_collision(tmp_path):
+    db = Database(str(tmp_path / "cs.db"))
+    await db.connect()
+    try:
+        pers = await db.create_personality(
+            PersonalityCreate(
+                name="Generalist Operator",
+                system_prompt="Operate Linux machines.",
+            )
+        )
+        m1, _ = await db.register_or_update_machine(
+            machine_id="m_oxn", hostname="oxn", label="oxn"
+        )
+        m2, _ = await db.register_or_update_machine(
+            machine_id="m_hsc", hostname="hsc", label="hsc"
+        )
+        m3, _ = await db.register_or_update_machine(
+            machine_id="m_hsc2", hostname="hsc", label="hsc"
+        )
+        team = await db.create_team(TeamCreate(name="Fleet", goal="Setup"))
+
+        a1 = await db.create_assignment(team_id=team.id, machine_id=m1.id, personality_id=pers.id)
+        a2 = await db.create_assignment(team_id=team.id, machine_id=m2.id, personality_id=pers.id)
+        a3 = await db.create_assignment(team_id=team.id, machine_id=m3.id, personality_id=pers.id)
+
+        assert a1.callsign == "generalist-operator"
+        assert a2.callsign == "generalist-operator-hsc"
+        assert a3.callsign == "generalist-operator-2"
     finally:
         await db.close()

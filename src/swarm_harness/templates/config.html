@@ -166,9 +166,16 @@ async function discoverModels() {
   const dl = document.getElementById("discovered-models");
   dl.innerHTML = (res.models || []).map(m => `<option value="${SwarmUI.escapeHtml(m)}"></option>`).join("");
   if (res.ok && res.models.length) {
-    out.innerHTML = `<span class="badge badge-online">OK</span> Discovered ${res.models.length} model(s):<pre>${SwarmUI.escapeHtml(res.models.join("\n"))}</pre>`;
+    const ctxNote = res.detected_context_window
+      ? `<div class="muted mono">Detected server n_ctx: ${res.detected_context_window}</div>`
+      : "";
+    out.innerHTML = `<span class="badge badge-online">OK</span> Discovered ${res.models.length} model(s):<pre>${SwarmUI.escapeHtml(res.models.join("\n"))}</pre>${ctxNote}`;
     const inp = document.getElementById("cfg-llm-model");
     if (!inp.value) inp.value = res.models[0];
+    if (res.detected_context_window) {
+      const ctxInp = document.querySelector('#config-form [name="context_window"]');
+      if (ctxInp) ctxInp.value = res.detected_context_window;
+    }
   } else {
     out.innerHTML = `<span class="badge badge-error">ERROR</span> ${SwarmUI.escapeHtml(res.error || "No models found")}`;
   }
@@ -182,8 +189,9 @@ async function testLlm() {
     body: JSON.stringify(collectConfig()),
   });
   if (res.ok) {
+    const ctxPart = res.detected_context_window ? ` · n_ctx: ${res.detected_context_window}` : "";
     out.innerHTML = `
-      <div><span class="badge badge-online">CONNECTED</span> Model: <code>${SwarmUI.escapeHtml(res.model_used)}</code> · ${Math.round(res.duration_ms)}ms</div>
+      <div><span class="badge badge-online">CONNECTED</span> Model: <code>${SwarmUI.escapeHtml(res.model_used)}</code> · ${Math.round(res.duration_ms)}ms${ctxPart}</div>
       <pre>Reply: ${SwarmUI.escapeHtml(res.reply)}</pre>
       ${res.thinking ? `<pre>Thinking: ${SwarmUI.escapeHtml(res.thinking)}</pre>` : ''}
       <div class="muted mono">Models: ${SwarmUI.escapeHtml((res.models || []).join(", "))} · Log #${res.call_id}</div>`;

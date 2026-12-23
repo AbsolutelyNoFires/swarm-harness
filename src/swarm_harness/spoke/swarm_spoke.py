@@ -69,7 +69,9 @@ SPOKE_TOOLS_SCHEMA: list[dict[str, Any]] = [
             "name": "memory",
             "description": (
                 "Read, write, or delete persistent key-value memories stored on the Hub "
-                "(survives VM teardown). scope='agent' is personal/portable; scope='team' is shared."
+                "(survives VM teardown). scope='agent' is portable personality memory "
+                "(persists across VMs and is shared if multiple machines use the same personality; "
+                "prefix keys with hostname if machine-specific); scope='team' is shared across the current team."
             ),
             "parameters": {
                 "type": "object",
@@ -472,12 +474,22 @@ class ContextManager:
         self.messages: list[dict[str, Any]] = []
         self.last_chat_seq: int = 0
         self.recent_actions: list[str] = []
+        self._last_actual_prompt_tokens: int | None = None
+        self._last_actual_msg_count: int = 0
 
     def reset(self) -> None:
         self.epoch = 0
         self.messages = []
         self.last_chat_seq = 0
         self.recent_actions = []
+        self._last_actual_prompt_tokens = None
+        self._last_actual_msg_count = 0
+
+    def record_usage(self, prompt_tokens: int | None) -> None:
+        """Record actual upstream prompt token count for accurate compaction budgeting."""
+        if prompt_tokens is not None and prompt_tokens > 0:
+            self._last_actual_prompt_tokens = int(prompt_tokens)
+            self._last_actual_msg_count = len(self.messages)
 
     def start_epoch(
         self,
@@ -546,17 +558,32 @@ class ContextManager:
 
         agent_mems = memories.get("agent") or []
         team_mems = memories.get("team") or []
+        self_mach_id = mach.get("id") or ""
         mem_lines = ["## Persistent Memories (Hub-Synced)"]
         if agent_mems:
-            mem_lines.append("### Personal Memories")
+            mem_lines.append("### Personal / Personality Memories (portable across VMs)")
             for m in agent_mems:
-                mem_lines.append(f"- {m['key']}: {m['value']}")
+                src_mid = m.get("updated_by_machine_id") or ""
+                src_label = m.get("updated_by_machine_label") or src_mid
+                origin = (
+                    f" [recorded on {src_label}]"
+                    if src_mid and self_mach_id and src_mid != self_mach_id
+                    else ""
+                )
+                mem_lines.append(f"- {m['key']}{origin}: {m['value']}")
         else:
-            mem_lines.append("### Personal Memories\n- (none saved yet)")
+            mem_lines.append("### Personal / Personality Memories\n- (none saved yet)")
         if team_mems:
             mem_lines.append("### Shared Team Memories")
             for m in team_mems:
-                mem_lines.append(f"- {m['key']}: {m['value']}")
+                src_mid = m.get("updated_by_machine_id") or ""
+                src_label = m.get("updated_by_machine_label") or src_mid
+                origin = (
+                    f" [by {src_label}]"
+                    if src_mid and self_mach_id and src_mid != self_mach_id
+                    else ""
+                )
+                mem_lines.append(f"- {m['key']}{origin}: {m['value']}")
         sys_sections.append("\n".join(mem_lines))
 
         harness_rules = [
@@ -604,6 +631,45 @@ class ContextManager:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": "\n\n".join(opening_parts)},
         ]
+        self._last_actual_prompt_tokens = None
+        self._last_actual_msg_count = 0
+
+    def format_mid_turn_update(
+        self,
+        new_messages: list[dict[str, Any]],
+        *,
+        topology_note: str = "",
+    ) -> str:
+        """Consume fresh chat/topology deltas arriving mid-turn without breaking tool alternation."""
+        fresh: list[dict[str, Any]] = []
+        for msg in new_messages:
+            seq = int(msg.get("team_seq") or 0)
+            if seq > self.last_chat_seq:
+                fresh.append(msg)
+                self.last_chat_seq = seq
+
+        lines: list[str] = []
+        if topology_note:
+            lines.append(f"[Topology Update] {topology_note}")
+        for msg in fresh:
+            seq = int(msg.get("team_seq") or 0)
+            sender = msg.get("sender_name", "unknown")
+            stype = msg.get("sender_type", "")
+            prefix = f"@{sender}" if stype in ("agent", "operator") else f"[{sender}]"
+            lines.append(f"[#{seq}] {prefix}: {msg.get('content', '')}")
+
+        if not lines:
+            return ""
+        seq_attr = (
+            f' seq_range="{fresh[0]["team_seq"]}..{fresh[-1]["team_seq"]}"'
+            if fresh
+            else ""
+        )
+        return (
+            f'<swarm_update reason="mid_turn"{seq_attr}>\n'
+            + "\n".join(lines)
+            + "\n</swarm_update>"
+        )
 
     def append_swarm_update(
         self,
@@ -667,6 +733,16 @@ class ContextManager:
             }
         )
 
+    def append_to_last_tool_result(self, suffix: str) -> bool:
+        """Attach an append-only notice/update to the most recent tool result message."""
+        if not suffix or not self.messages or self.messages[-1].get("role") != "tool":
+            return False
+        existing = str(self.messages[-1].get("content") or "")
+        self.messages[-1]["content"] = (
+            f"{existing}\n\n{suffix}" if existing else suffix
+        )
+        return True
+
     def record_action_summary(self, line: str) -> None:
         self.recent_actions.append(line[:260])
         if len(self.recent_actions) > 16:
@@ -679,13 +755,25 @@ class ContextManager:
             f"- {a}" for a in self.recent_actions[-12:]
         )
 
-    def estimate_tokens(self) -> int:
+    @staticmethod
+    def _estimate_msgs_tokens(msgs: list[dict[str, Any]]) -> int:
         total_chars = 0
-        for msg in self.messages:
+        for msg in msgs:
             total_chars += len(str(msg.get("content") or ""))
             if msg.get("tool_calls"):
                 total_chars += len(json.dumps(msg["tool_calls"], default=str))
-        return max(1, total_chars // 4)
+        return total_chars // 4
+
+    def estimate_tokens(self) -> int:
+        if (
+            self._last_actual_prompt_tokens is not None
+            and self._last_actual_msg_count <= len(self.messages)
+        ):
+            delta = self._estimate_msgs_tokens(
+                self.messages[self._last_actual_msg_count :]
+            )
+            return max(1, self._last_actual_prompt_tokens + delta)
+        return max(1, self._estimate_msgs_tokens(self.messages))
 
     def needs_compaction(self, context_window: int, threshold: float) -> bool:
         if not self.messages:
@@ -1054,7 +1142,7 @@ class SpokeDaemon:
             return
 
         # Fetch fresh bundle & compact ONLY when context exceeds threshold
-        ctx_window = int(rt_cfg.get("context_window", 8192))
+        ctx_window = int(rt_cfg.get("context_window", 32768))
         compact_thresh = float(rt_cfg.get("compaction_threshold", 0.75))
         if not self.ctx.messages:
             self.ctx.start_epoch(bundle, cwd=self.shell.cwd)
@@ -1088,7 +1176,7 @@ class SpokeDaemon:
             appended = self.ctx.append_swarm_update(
                 pending_msgs, reason=reason, topology_note=topo_note
             )
-            if not appended and reason == "new_chat":
+            if not appended and reason in ("new_chat", "mention", "operator_message"):
                 return
 
         turn_id = f"turn_{uuid.uuid4().hex[:10]}"
@@ -1124,7 +1212,8 @@ class SpokeDaemon:
                         break
 
                 steps_run = step
-                self._emit_state(asg_id, "crunching", f"LLM step {step}/{max_steps}")
+                # Report queued before POST; Hub transitions state -> crunching once GPU slot is acquired
+                self._emit_state(asg_id, "queued", f"Requesting GPU (step {step}/{max_steps})")
 
                 llm_payload: dict[str, Any] = {
                     "model": rt_cfg.get("llm_model") or "default",
@@ -1149,6 +1238,9 @@ class SpokeDaemon:
                     extra_headers=headers,
                     timeout=llm_timeout,
                 )
+
+                meta = resp.get("x_swarm_meta") or {}
+                self.ctx.record_usage(meta.get("prompt_tokens"))
 
                 choices = resp.get("choices") or []
                 msg = choices[0].get("message", {}) if choices else {}
@@ -1271,6 +1363,34 @@ class SpokeDaemon:
 
                 if should_end:
                     break
+
+                # Inject any new chat/topology messages that arrived while we ran tools
+                # (or while our GPU lease was preempted during a long bash command)
+                if step < max_steps:
+                    with self._state_lock:
+                        mid_msgs = list(self._pending_messages)
+                        self._pending_messages.clear()
+                        mid_topo = self._pending_topology_note
+                        self._pending_topology_note = ""
+                    if mid_msgs or mid_topo:
+                        mid_block = self.ctx.format_mid_turn_update(
+                            mid_msgs, topology_note=mid_topo
+                        )
+                        if mid_block:
+                            self.ctx.append_to_last_tool_result(mid_block)
+
+                    # Warn agent right before the final step so it can post a concise summary & end_turn
+                    if max_steps >= 2 and step == max_steps - 1:
+                        chat_hint = (
+                            "Post a concise status update with `send_chat` if you have findings, "
+                            if not sent_chats_this_turn
+                            else "Share any remaining update with `send_chat` if needed, "
+                        )
+                        self.ctx.append_to_last_tool_result(
+                            f"[Harness notice: step {step}/{max_steps} complete — the next step is "
+                            f"your final step in this turn. Do not start new long-running commands. "
+                            f"{chat_hint}and call `end_turn` to release the GPU.]"
+                        )
 
             if used_action_tool:
                 self._consecutive_no_tool_turns = 0

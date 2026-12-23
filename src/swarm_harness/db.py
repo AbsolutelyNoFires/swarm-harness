@@ -1054,13 +1054,36 @@ class Database:
         # Generate clean unique callsign within the team if omitted
         base_cs = callsign.strip().lstrip("@")
         if not base_cs:
-            slug = "".join(
-                c.lower() if c.isalnum() else "-" for c in pers.name
-            ).strip("-")
-            slug = "-".join(part for part in slug.split("-") if part)[:18] or "agent"
+            def _clean_slug(raw: str, max_len: int) -> str:
+                parts = [
+                    p
+                    for p in "".join(
+                        c.lower() if c.isalnum() else "-" for c in raw
+                    ).split("-")
+                    if p
+                ]
+                if not parts:
+                    return ""
+                out: list[str] = []
+                total = 0
+                for part in parts:
+                    added = len(part) + (1 if out else 0)
+                    if out and total + added > max_len:
+                        break
+                    out.append(part[:max_len] if not out else part)
+                    total += added
+                return "-".join(out)[:max_len].strip("-")
+
+            slug = _clean_slug(pers.name, 24) or "agent"
             existing_members = await self.list_team_assignments(team_id, active_only=True)
             taken = {a.callsign.lower() for a in existing_members}
             candidate = slug
+            if candidate.lower() in taken:
+                mach_slug = _clean_slug(mach.label or mach.hostname, 12)
+                if mach_slug:
+                    mach_candidate = f"{slug}-{mach_slug}"[:38].strip("-")
+                    if mach_candidate.lower() not in taken:
+                        candidate = mach_candidate
             idx = 2
             while candidate.lower() in taken:
                 candidate = f"{slug}-{idx}"

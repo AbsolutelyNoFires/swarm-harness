@@ -364,6 +364,7 @@ class LLMProxyService:
         self.scheduler = scheduler
         self.event_bus = event_bus
         self._client = httpx.AsyncClient(transport=transport)
+        self._detected_model_cache: dict[str, tuple[str, float]] = {}
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -418,6 +419,90 @@ class LLMProxyService:
                     model_ids.append(str(item.get("id") or item.get("name")))
         return model_ids
 
+    async def detect_context_window(self, cfg: HubConfig) -> int | None:
+        """Best-effort probe of llama.cpp /props for the loaded server n_ctx."""
+        base = cfg.llm_base_url.rstrip("/")
+        root = base[:-3] if base.endswith("/v1") else base
+        props_url = f"{root}/props"
+        try:
+            resp = await self._client.get(
+                props_url,
+                headers=self._headers(cfg),
+                timeout=min(cfg.llm_timeout_seconds, 5.0),
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        gen_settings = data.get("default_generation_settings")
+        if isinstance(gen_settings, dict) and gen_settings.get("n_ctx"):
+            try:
+                return int(gen_settings["n_ctx"])
+            except (TypeError, ValueError):
+                return None
+        if data.get("n_ctx"):
+            try:
+                return int(data["n_ctx"])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    async def _resolve_effective_model(
+        self, cfg: HubConfig, requested_model: str
+    ) -> str:
+        """Resolve effective model ID, probing /models when blank/'default' for auto format detection."""
+        explicit = cfg.llm_model.strip()
+        if explicit:
+            return explicit
+        req_clean = requested_model.strip()
+        if req_clean and req_clean.lower() != "default":
+            return req_clean
+        cache_key = cfg.llm_base_url.rstrip("/")
+        now = time.monotonic()
+        cached = self._detected_model_cache.get(cache_key)
+        if cached and (now - cached[1]) < 60.0:
+            return cached[0]
+        try:
+            models = await self.list_models(cfg)
+            if models:
+                self._detected_model_cache[cache_key] = (models[0], now)
+                return models[0]
+        except LLMProxyError:
+            pass
+        return req_clean or "default"
+
+    async def _publish_assignment_state(
+        self,
+        *,
+        assignment_id: str | None,
+        team_id: str | None,
+        machine_id: str | None,
+        callsign: str | None,
+        agent_state: str,
+        detail: str = "",
+    ) -> None:
+        if not assignment_id:
+            return
+        try:
+            await self.db.update_assignment_state(assignment_id, agent_state)
+        except Exception:
+            pass
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "assignment_state",
+                {
+                    "team_id": team_id,
+                    "assignment_id": assignment_id,
+                    "machine_id": machine_id,
+                    "callsign": callsign,
+                    "agent_state": agent_state,
+                    "detail": detail,
+                },
+            )
+
     async def test_connection(self, cfg: HubConfig) -> dict[str, Any]:
         """Discover models and run a short diagnostic chat completion through the proxy."""
         t0 = time.perf_counter()
@@ -429,6 +514,7 @@ class LLMProxyService:
             list_error = str(exc)
 
         chosen_model = cfg.llm_model.strip() or (models[0] if models else "default")
+        detected_ctx = await self.detect_context_window(cfg)
         try:
             resp = await self.proxy_chat_completion(
                 cfg,
@@ -448,6 +534,7 @@ class LLMProxyService:
                 "ok": True,
                 "models": models,
                 "model_used": chosen_model,
+                "detected_context_window": detected_ctx,
                 "reply": choice_msg.get("content", ""),
                 "thinking": meta.get("thinking_text", ""),
                 "duration_ms": (time.perf_counter() - t0) * 1000.0,
@@ -512,10 +599,8 @@ class LLMProxyService:
                 error_type="invalid_request",
             )
 
-        model = (
-            cfg.llm_model.strip()
-            or str(request_body.get("model") or "").strip()
-            or "default"
+        model = await self._resolve_effective_model(
+            cfg, str(request_body.get("model") or "")
         )
         fmt_mode = resolve_format_mode(cfg.llm_format_mode, model)
         normalized_messages = normalize_messages(
@@ -556,6 +641,15 @@ class LLMProxyService:
         # Pass cache_prompt=true for llama.cpp servers to explicitly preserve KV cache
         upstream_payload["cache_prompt"] = True
 
+        await self._publish_assignment_state(
+            assignment_id=assignment_id,
+            team_id=team_id,
+            machine_id=machine_id,
+            callsign=callsign,
+            agent_state="queued",
+            detail=f"Waiting for GPU (step {step_index})",
+        )
+
         lease = await self.scheduler.acquire_step(
             turn_id=effective_turn_id,
             step_index=step_index,
@@ -564,6 +658,15 @@ class LLMProxyService:
             assignment_id=assignment_id,
             callsign=callsign,
             priority=priority,
+        )
+
+        await self._publish_assignment_state(
+            assignment_id=assignment_id,
+            team_id=team_id,
+            machine_id=machine_id,
+            callsign=callsign,
+            agent_state="crunching",
+            detail=f"LLM step {step_index}",
         )
 
         endpoint = self._endpoint(cfg.llm_base_url, "/chat/completions")

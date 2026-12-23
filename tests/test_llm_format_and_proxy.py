@@ -218,3 +218,91 @@ async def test_llm_proxy_logs_canonical_normalized_and_kv_timings(tmp_path):
     finally:
         await proxy.close()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_proxy_auto_detects_model_context_and_updates_assignment_state(tmp_path):
+    from swarm_harness.models import TeamCreate
+
+    db = Database(str(tmp_path / "auto_proxy.db"))
+    await db.connect()
+    bus = EventBus()
+    scheduler = GPUTurnScheduler(event_bus=bus)
+
+    captured_upstream: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "gemma-3-12b-it"}]},
+            )
+        if request.url.path.endswith("/props"):
+            return httpx.Response(
+                200,
+                json={"default_generation_settings": {"n_ctx": 65536}},
+            )
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_upstream.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-auto",
+                "model": "gemma-3-12b-it",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 5},
+            },
+        )
+
+    proxy = LLMProxyService(
+        db=db, scheduler=scheduler, event_bus=bus, transport=httpx.MockTransport(handler)
+    )
+    try:
+        pers = (await db.list_personalities())[0]
+        mach, _ = await db.register_or_update_machine(machine_id="m1", hostname="box1")
+        team = await db.create_team(TeamCreate(name="T", goal="G"))
+        asg = await db.create_assignment(team_id=team.id, machine_id=mach.id, personality_id=pers.id)
+
+        cfg = HubConfig(
+            llm_base_url="http://cuda:8080/v1",
+            llm_model="",  # blank -> should probe /models and auto-detect gemma_strict!
+            llm_format_mode="auto",
+            llm_tool_mode="auto",
+        )
+        assert await proxy.detect_context_window(cfg) == 65536
+
+        await proxy.proxy_chat_completion(
+            cfg,
+            {
+                "model": "default",
+                "messages": [
+                    {"role": "system", "content": "Sys"},
+                    {"role": "user", "content": "Hi"},
+                ],
+                "tools": [{"type": "function", "function": {"name": "bash"}}],
+            },
+            team_id=team.id,
+            assignment_id=asg.id,
+            machine_id=mach.id,
+            callsign=asg.callsign,
+            turn_id="turn_auto",
+            step_index=1,
+            release_after=True,
+        )
+        # Should have auto-detected gemma-3-12b-it -> gemma_strict (system folded into user, no native tools)
+        assert captured_upstream[0]["model"] == "gemma-3-12b-it"
+        assert captured_upstream[0]["messages"][0]["role"] == "user"
+        assert "tools" not in captured_upstream[0]
+
+        updated_asg = await db.get_assignment(asg.id)
+        assert updated_asg is not None
+        assert updated_asg.agent_state == "crunching"
+    finally:
+        await proxy.close()
+        await db.close()

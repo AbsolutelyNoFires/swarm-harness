@@ -748,9 +748,20 @@ def create_app(
         cfg = await db.get_config()
         try:
             models = await llm_proxy.list_models(cfg)
-            return {"ok": True, "models": models, "error": None}
+            detected_ctx = await llm_proxy.detect_context_window(cfg)
+            return {
+                "ok": True,
+                "models": models,
+                "detected_context_window": detected_ctx,
+                "error": None,
+            }
         except LLMProxyError as exc:
-            return {"ok": False, "models": [], "error": str(exc)}
+            return {
+                "ok": False,
+                "models": [],
+                "detected_context_window": None,
+                "error": str(exc),
+            }
 
     @app.post("/api/config/test-llm")
     async def api_test_llm(override: HubConfig | None = None) -> dict[str, Any]:

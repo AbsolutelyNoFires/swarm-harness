@@ -31,7 +31,7 @@ class HubConfig(BaseModel):
     disable_thinking: bool = False
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)
     max_tokens: int = Field(default=2048, ge=64, le=32768)
-    context_window: int = Field(default=8192, ge=1024, le=262144)
+    context_window: int = Field(default=32768, ge=1024, le=262144)
     compaction_threshold: float = Field(default=0.75, ge=0.3, le=0.95)
     llm_timeout_seconds: float = Field(default=600.0, ge=10.0, le=3600.0)
 
