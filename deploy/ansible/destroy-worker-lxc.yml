@@ -1,0 +1,66 @@
+# Destroy one container the Hub had made. Succeeds if it is already gone, and refuses if the
+# container with that number has another name.
+#
+# From the Hub, per task:   vmid, lxc_hostname
+# From the variable group:  the same as for spawn-worker-lxc.yml
+- name: Destroy the container
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    pve_validate_certs: true
+    api: "{{ pve_api_url }}/api2/json/nodes/{{ pve_node }}"
+  module_defaults:
+    ansible.builtin.uri:
+      validate_certs: "{{ pve_validate_certs }}"
+      headers:
+        Authorization: "PVEAPIToken={{ pve_token_id }}={{ pve_token_secret }}"
+      return_content: true
+  tasks:
+    - name: Refuse anything the Hub would not ask for
+      ansible.builtin.assert:
+        that:
+          - vmid | int >= 8000
+          - vmid | int <= 8999
+          - lxc_hostname is match('^swarm-tmp-[0-9a-f]{8}$')
+        quiet: true
+
+    - name: List the containers this token can see
+      ansible.builtin.uri:
+        url: "{{ api }}/lxc"
+      register: containers
+
+    # Without its permissions the token sees nothing, which must not pass for "already gone"
+    - name: Check that the list can be trusted
+      ansible.builtin.assert:
+        that: containers.json.data | selectattr('vmid', 'in', [golden_vmid | int, golden_vmid | string]) | list | length == 1
+        fail_msg: The Proxmox token can't see the golden template, so its permissions are wrong.
+        quiet: true
+
+    - name: Find ours
+      ansible.builtin.set_fact:
+        found: "{{ containers.json.data | selectattr('vmid', 'in', [vmid | int, vmid | string]) | list }}"
+
+    - name: Refuse to destroy anything else
+      ansible.builtin.assert:
+        that: found | length == 0 or found[0].name == lxc_hostname
+        fail_msg: "Container {{ vmid }} is not {{ lxc_hostname }}; leaving it alone."
+        quiet: true
+
+    - name: Destroy it
+      when: found | length > 0
+      block:
+        - name: Ask Proxmox
+          ansible.builtin.uri:
+            url: "{{ api }}/lxc/{{ vmid }}?force=1&purge=1"
+            method: DELETE
+          register: gone
+
+        - name: Wait until it is done
+          ansible.builtin.uri:
+            url: "{{ api }}/tasks/{{ gone.json.data | urlencode }}/status"
+          register: gone_task
+          until: gone_task.json.data.status == 'stopped'
+          retries: 60
+          delay: 2
+          failed_when: gone_task.json.data.exitstatus | default('OK') != 'OK'

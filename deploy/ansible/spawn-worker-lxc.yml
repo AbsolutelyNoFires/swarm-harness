@@ -1,0 +1,133 @@
+# Clone the golden template into the swarm pool, boot it, and enroll it with the Hub.
+#
+# From the Hub, per task:   vmid, lxc_hostname, hub_url, reservation_token (secret)
+# From the variable group:  pve_api_url, pve_node, pve_token_id, golden_vmid, pve_storage,
+#                           pve_token_secret (secret)
+#   to join a tailnet:      tailscale_auth_key (secret), tailscale_login_server
+- name: Make the container
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    pve_pool: swarm-ephemeral
+    pve_validate_certs: true
+    api: "{{ pve_api_url }}/api2/json/nodes/{{ pve_node }}"
+  module_defaults:
+    ansible.builtin.uri:
+      validate_certs: "{{ pve_validate_certs }}"
+      headers:
+        Authorization: "PVEAPIToken={{ pve_token_id }}={{ pve_token_secret }}"
+      return_content: true
+  tasks:
+    - name: Refuse anything the Hub would not ask for
+      ansible.builtin.assert:
+        that:
+          - vmid | int >= 8000
+          - vmid | int <= 8999
+          - lxc_hostname is match('^swarm-tmp-[0-9a-f]{8}$')
+          - hub_url is match('^https?://[A-Za-z0-9.:_/-]+$')
+          - reservation_token is match('^reserve_[A-Za-z0-9_-]+$')
+        quiet: true
+
+    - name: Clone the golden template
+      ansible.builtin.uri:
+        url: "{{ api }}/lxc/{{ golden_vmid }}/clone"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          newid: "{{ vmid }}"
+          hostname: "{{ lxc_hostname }}"
+          pool: "{{ pve_pool }}"
+          storage: "{{ pve_storage }}"
+          full: "1"
+      register: clone
+      # The template is locked while another clone is being made. Nothing else is worth repeating
+      until: clone.status == 200 or 'is locked' not in clone.content | default('')
+      retries: 60
+      delay: 5
+      failed_when: clone.status != 200
+
+    - name: Wait for the clone
+      ansible.builtin.uri:
+        url: "{{ api }}/tasks/{{ clone.json.data | urlencode }}/status"
+      register: clone_task
+      until: clone_task.json.data.status == 'stopped'
+      retries: 120
+      delay: 3
+      failed_when: clone_task.json.data.exitstatus | default('OK') != 'OK'
+
+    - name: Start the container
+      ansible.builtin.uri:
+        url: "{{ api }}/lxc/{{ vmid }}/status/start"
+        method: POST
+        body_format: form-urlencoded
+        body: {}
+
+    - name: Wait for its address
+      ansible.builtin.uri:
+        url: "{{ api }}/lxc/{{ vmid }}/interfaces"
+      register: net
+      vars:
+        addresses: >-
+          {{ net.json.data | default([], true) | selectattr('name', 'equalto', 'eth0')
+             | selectattr('inet', 'defined') | map(attribute='inet') | list }}
+      until: addresses | length > 0
+      retries: 60
+      delay: 2
+
+    - name: Remember it for the next play
+      ansible.builtin.add_host:
+        name: "{{ lxc_hostname }}"
+        groups: worker
+        ansible_host: >-
+          {{ (net.json.data | selectattr('name', 'equalto', 'eth0')
+              | map(attribute='inet') | first).split('/')[0] }}
+        ansible_user: root
+        # Every clone is new, and addresses get reused
+        ansible_ssh_common_args: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+        spoke_hub_url: "{{ hub_url }}"
+        spoke_token: "{{ reservation_token }}"
+        tailnet_key: "{{ tailscale_auth_key | default('') }}"
+        tailnet_server: "{{ tailscale_login_server | default('https://controlplane.tailscale.com') }}"
+
+- name: Enroll it
+  hosts: worker
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    # Comes first, as the Hub's name may only work inside the tailnet
+    - name: Join the tailnet
+      when: tailnet_key | length > 0
+      ansible.builtin.shell: |
+        set -eu
+        # Clones must not share an identity the template may have had
+        systemctl stop tailscaled
+        rm -f /var/lib/tailscale/tailscaled.state
+        systemctl start tailscaled
+        umask 077
+        key=$(mktemp)
+        trap 'rm -f "$key"' EXIT
+        printf %s "$KEY" > "$key"
+        tailscale up --auth-key="file:$key" --login-server="$SERVER" --timeout=90s
+        # tailscale --exit-node=your-exit-node --exit-node-allow-lan-access
+      environment:
+        KEY: "{{ tailnet_key }}"
+        SERVER: "{{ tailnet_server }}"
+      no_log: true
+      changed_when: true
+
+    - name: Install and start the Spoke
+      ansible.builtin.shell: |
+        set -eu
+        script=$(mktemp)
+        curl -fsSL --retry 5 --retry-all-errors "$HUB/enroll.sh?token=$TOKEN" -o "$script"
+        bash "$script"
+        rm -f "$script"
+      environment:
+        HUB: "{{ spoke_hub_url }}"
+        TOKEN: "{{ spoke_token }}"
+      no_log: true
+      changed_when: true

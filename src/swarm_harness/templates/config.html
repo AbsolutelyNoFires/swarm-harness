@@ -97,6 +97,11 @@
         </div>
       </div>
 
+      <div class="form-row">
+        <label for="cfg-max-db">Database size limit (MB; now {{ used_mb }}). The oldest LLM calls and activity go first; memories and archives are kept.</label>
+        <input id="cfg-max-db" name="max_database_mb" type="number" min="200" value="{{ cfg.max_database_mb }}" />
+      </div>
+
       <div class="flex-wrap mb-2">
         <label class="flex" style="width:auto; color:var(--text);">
           <input type="checkbox" name="disable_thinking" style="width:auto;" {% if cfg.disable_thinking %}checked{% endif %} />
@@ -112,6 +117,46 @@
     </form>
   </div>
 
+  <div>
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Mattermost</h2>
+      <button type="button" class="btn btn-sm" id="mm-check">Check setup</button>
+    </div>
+    <form id="mm-form">
+      <div class="form-row"><label for="mm-url">Server URL</label><input id="mm-url" name="mm_base_url" form="config-form" type="url" required value="{{ cfg.mm_base_url }}" /></div>
+      <div class="form-row"><label for="mm-team">Default team ID (blank if the server has just one)</label><input id="mm-team" name="mm_default_team_id" form="config-form" list="mm-teams" value="{{ cfg.mm_default_team_id }}" /><datalist id="mm-teams"></datalist></div>
+      <div class="form-row"><label for="mm-ignored">Channels to ignore (names as in their URLs; Mattermost adds every bot to these two)</label><input id="mm-ignored" name="mm_ignored_channels" form="config-form" value="{{ cfg.mm_ignored_channels }}" /></div>
+      <div class="form-row">
+        <label for="mm-token">Admin token ({{ 'set; enter a new one to replace it' if has_mm_token else 'not set' }})</label>
+        <input id="mm-token" type="password" autocomplete="off" placeholder="Only valid for the server URL above" />
+      </div>
+      <button type="submit" class="btn btn-primary">Save Mattermost settings</button>
+    </form>
+    <div id="mm-output" class="muted mt-3" role="status"></div>
+  </div>
+  <div class="card">
+    <div class="card-header">
+      <h2 class="card-title">Temporary machines (Semaphore)</h2>
+      <button type="button" class="btn btn-sm" id="sem-check">Check setup</button>
+    </div>
+    <p class="muted">Lets coordinators and team pages make Proxmox containers. See docs/proxmox_semaphore_setup.md.</p>
+    <form id="sem-form">
+      <div class="form-row"><label for="sem-url">Semaphore URL (blank to turn this off)</label><input id="sem-url" name="semaphore_url" type="url" value="{{ cfg.semaphore_url }}" /></div>
+      <div class="grid-2">
+        <div class="form-row"><label for="sem-project">Project ID</label><input id="sem-project" name="semaphore_project_id" type="number" min="1" required value="{{ cfg.semaphore_project_id }}" /></div>
+        <div class="form-row"><label for="sem-max">Most machines at once</label><input id="sem-max" name="max_temp_machines" type="number" min="0" max="50" required value="{{ cfg.max_temp_machines }}" /></div>
+        <div class="form-row"><label for="sem-spawn">Spawn template ID</label><input id="sem-spawn" name="semaphore_spawn_template_id" type="number" min="0" required value="{{ cfg.semaphore_spawn_template_id }}" /></div>
+        <div class="form-row"><label for="sem-destroy">Destroy template ID</label><input id="sem-destroy" name="semaphore_destroy_template_id" type="number" min="0" required value="{{ cfg.semaphore_destroy_template_id }}" /></div>
+      </div>
+      <div class="form-row">
+        <label for="sem-token">API token ({{ 'set; enter a new one to replace it' if has_semaphore_token else 'not set' }})</label>
+        <input id="sem-token" type="password" autocomplete="off" placeholder="Only valid for the URL above" />
+      </div>
+      <button type="submit" class="btn btn-primary">Save Semaphore settings</button>
+    </form>
+    <div id="sem-output" class="muted mt-3" role="status"></div>
+  </div>
   <div class="card">
     <div class="card-header">
       <h2 class="card-title">Diagnostics &amp; Connection Test</h2>
@@ -119,6 +164,7 @@
     <div id="test-output" class="muted">
       Click <strong>Discover Models</strong> or <strong>Test Connection</strong> to verify connectivity to <code>{{ cfg.llm_base_url }}</code>.
     </div>
+  </div>
   </div>
 </div>
 {% endblock %}
@@ -143,7 +189,11 @@ function collectConfig() {
     lease_idle_yield_seconds: parseFloat(fd.get("lease_idle_yield_seconds")),
     max_steps_per_turn: parseInt(fd.get("max_steps_per_turn"), 10),
     max_auto_replies_without_tool: parseInt(fd.get("max_auto_replies_without_tool"), 10),
+    max_database_mb: parseInt(fd.get("max_database_mb"), 10),
     public_hub_url: fd.get("public_hub_url") || "",
+    mm_base_url: fd.get("mm_base_url"),
+    mm_default_team_id: fd.get("mm_default_team_id") || "",
+    mm_ignored_channels: fd.get("mm_ignored_channels") || "",
     disable_thinking: form.querySelector("[name=disable_thinking]").checked,
     auto_post_plain_reply: form.querySelector("[name=auto_post_plain_reply]").checked,
     global_paused: document.getElementById("btn-global-pause")?.dataset.paused === "1",
@@ -157,6 +207,56 @@ document.getElementById("config-form").addEventListener("submit", async (e) => {
     body: JSON.stringify(collectConfig()),
   });
   SwarmUI.showToast("Configuration saved");
+});
+
+async function checkMattermost() {
+  const out = document.getElementById("mm-output");
+  out.textContent = "Checking...";
+  const res = await SwarmUI.api("/api/mattermost/check", { method: "POST" });
+  document.getElementById("mm-teams").replaceChildren(
+    ...res.teams.map((t) => new Option(t.name, t.id)));
+  out.textContent = res.ok
+    ? `Ready: signed in as @${res.admin}, able to create bots.`
+    : res.problems.join(" ");
+}
+document.getElementById("mm-check").addEventListener("click", checkMattermost);
+document.getElementById("mm-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  // Save the URL first: the token is tied to the server it was entered for
+  await SwarmUI.api("/api/config", { method: "PUT", body: JSON.stringify(collectConfig()) });
+  const field = document.getElementById("mm-token");
+  if (field.value) {
+    await SwarmUI.api("/api/mattermost/admin-token", {
+      method: "PUT", body: JSON.stringify({ token: field.value }),
+    });
+    field.value = "";
+  }
+  SwarmUI.showToast("Mattermost settings saved");
+  await checkMattermost();
+});
+
+async function checkSemaphore() {
+  const out = document.getElementById("sem-output");
+  out.textContent = "Checking...";
+  const res = await SwarmUI.api("/api/semaphore/check", { method: "POST" });
+  out.textContent = res.ok
+    ? `Ready: "${res.templates[0]}" makes machines and "${res.templates[1]}" destroys them.`
+    : res.problems.join(" ");
+}
+document.getElementById("sem-check").addEventListener("click", checkSemaphore);
+document.getElementById("sem-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = Object.fromEntries(new FormData(e.target));
+  for (const key of Object.keys(body)) if (key !== "semaphore_url") body[key] = Number(body[key]);
+  body.semaphore_url = body.semaphore_url.trim().replace(/\/+$/, "");
+  await SwarmUI.api("/api/config", { method: "PUT", body: JSON.stringify(body) });
+  const field = document.getElementById("sem-token");
+  if (field.value) {
+    await SwarmUI.api("/api/semaphore/token", { method: "PUT", body: JSON.stringify({ token: field.value }) });
+    field.value = "";
+  }
+  SwarmUI.showToast("Semaphore settings saved");
+  if (body.semaphore_url) await checkSemaphore();
 });
 
 async function discoverModels() {

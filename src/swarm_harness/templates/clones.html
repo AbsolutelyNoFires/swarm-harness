@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% from "_mattermost.html" import mm_badge, mm_button %}
+{% block title %}Clones &amp; Archive — Swarm Harness{% endblock %}
+
+{% macro parent(c) %}{{ names.get(c.parent_character_id, "a deleted character") }}{% endmacro %}
+
+{% block content %}
+<div class="grid-2">
+  <section class="card">
+    <h2 class="card-title mb-2">Live clones ({{ live|length }})</h2>
+    {% for c in live %}
+    <div class="roster-card" data-id="{{ c.id }}" data-name="{{ c.name }}">
+      <div class="flex">
+        <img class="avatar" src="/avatars/{{ c.id }}.png?v={{ c.updated_at }}" alt="" />
+        <div style="flex:1; min-width:0;">
+          <strong>{{ c.name }}</strong> <span class="muted">from {{ parent(c) }}</span>
+          {% if not c.has_mm_token %}<div class="mono muted">@{{ c.mm_username }}</div>{% endif %}
+        </div>
+      </div>
+      <div class="flex-wrap mt-2">
+        {% if c.active_machine_id %}
+          <a class="badge badge-busy" href="/teams/{{ c.active_team_id }}">{{ c.active_team_name }} on {{ c.active_machine_label }}</a>
+        {% else %}<span class="badge">not on a machine</span>{% endif %}
+        {{ mm_badge(c, mm_status) }}
+        {% for r in c.roles %}<span class="badge badge-active">{{ r }}</span>{% endfor %}
+      </div>
+      {% if c.clone_note %}<div class="mt-2">{{ c.clone_note }}</div>{% endif %}
+      <details class="mt-2">
+        <summary>Memories ({{ mem_map[c.id]|length }})</summary>
+        {% for m in mem_map[c.id] %}<div class="event-item mt-2"><strong class="mono">{{ m.key }}</strong>: {{ m.value }}</div>{% endfor %}
+      </details>
+      <div class="flex-wrap mt-2">{{ mm_button(c) }}<button class="btn btn-sm btn-danger" data-archive>Archive</button></div>
+    </div>
+    {% else %}
+    <p class="muted">No live clones. Fork one from the <a href="/phonebook">Phone Book</a> or a team page.</p>
+    {% endfor %}
+  </section>
+
+  <section class="card">
+    <h2 class="card-title mb-2">Archive ({{ archived|length }})</h2>
+    {% for c in archived %}
+    {% set a = archives[c.id] %}
+    <div class="roster-card" id="{{ c.id }}">
+      <strong>{{ c.name }}</strong> <span class="muted">from {{ parent(c) }}</span>
+      <div class="muted mt-2">Archived <time data-epoch="{{ c.archived_at }}"></time>{% if a.callsign %}, last seen as @{{ a.callsign }}{% endif %}</div>
+      {% if a.reason %}<div class="mt-2">{{ a.reason }}</div>{% endif %}
+      <details class="mt-2">
+        <summary>Frozen memories ({{ a.memories|length }})</summary>
+        {% for m in a.memories %}<div class="event-item mt-2"><strong class="mono">{{ m.key }}</strong>: {{ m.value }}</div>{% endfor %}
+      </details>
+      <a class="btn btn-sm mt-2" href="/api/characters/{{ c.id }}/archive" target="_blank">Full record ({{ a.recent_events|length }} events)</a>
+    </div>
+    {% else %}
+    <p class="muted">Archived clones appear here with their memories frozen.</p>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.querySelectorAll("time[data-epoch]").forEach((t) => {
+  t.textContent = new Date(Number(t.dataset.epoch) * 1000).toLocaleString();
+});
+document.querySelectorAll("[data-archive]").forEach((button) => {
+  button.addEventListener("click", async () => {
+    const { id, name } = button.closest("[data-id]").dataset;
+    const reason = prompt(`Archive "${name}"? It leaves its machine and becomes read-only for good.\n\nReason (optional):`);
+    if (reason === null) return;
+    const res = await SwarmUI.api(`/api/characters/${id}/archive`, { method: "POST", body: JSON.stringify({ reason }) });
+    if (res.warning) alert(res.warning);
+    location.reload();
+  });
+});
+</script>
+{% endblock %}

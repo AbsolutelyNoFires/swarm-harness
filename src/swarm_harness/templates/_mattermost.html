@@ -1,0 +1,10 @@
+{# Mattermost state and connect button for one character; app.js handles the click #}
+{% macro mm_badge(c, status) %}
+{% if c.has_mm_token %}
+  {% set s = status.get(c.id, {"state": "connecting", "error": ""}) %}
+  <span class="badge {{ 'badge-online' if s.state == 'connected' else 'badge-busy' }}" title="{{ s.error }}">@{{ c.mm_username }}{% if s.state != 'connected' %} ({{ s.state }}){% endif %}</span>
+{% endif %}
+{% endmacro %}
+{% macro mm_button(c) %}
+{% if not c.has_mm_token %}<button class="btn btn-sm" data-mm-connect="{{ c.id }}" title="Create a Mattermost bot account for this character">Add to Mattermost</button>{% endif %}
+{% endmacro %}

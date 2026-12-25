@@ -304,6 +304,29 @@ def extract_json_tool_calls(
     ]
 
 
+def _format_native_arguments(raw_args: Any) -> str:
+    """Serialize valid dict/JSON tool arguments, preserving malformed strings verbatim.
+
+    Preserving malformed/truncated JSON strings (instead of silently coercing them to "{}")
+    lets the Spoke detect truncation (e.g. finish_reason="length") and report an actionable
+    error back to the model instead of running a tool with empty arguments.
+    """
+    if isinstance(raw_args, dict):
+        return json.dumps(raw_args)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return "{}"
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return json.dumps(parsed)
+        except json.JSONDecodeError:
+            return raw_args
+        return raw_args
+    return "{}"
+
+
 def extract_tool_calls(
     message: dict[str, Any],
     clean_content: str,
@@ -322,14 +345,14 @@ def extract_tool_calls(
             name = fn.get("name") or tc.get("name") or ""
             if not name:
                 continue
-            args = _coerce_arguments(fn.get("arguments", tc.get("arguments", {})))
+            args_str = _format_native_arguments(fn.get("arguments", tc.get("arguments", {})))
             normalized.append(
                 {
                     "id": str(tc.get("id") or f"call_nat_{idx}"),
                     "type": "function",
                     "function": {
                         "name": str(name),
-                        "arguments": json.dumps(args),
+                        "arguments": args_str,
                     },
                 }
             )

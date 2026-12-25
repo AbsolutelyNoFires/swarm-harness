@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+{% block title %}Org Chart — Swarm Harness Hub{% endblock %}
+
+{% block content %}
+<div class="card-header" style="margin-bottom: 14px;">
+  <div>
+    <h1 style="margin: 0; font-size: 20px;">Org Chart &amp; Swarm Hierarchy</h1>
+    <div class="muted" style="font-size: 13px;">
+      Live view of the unified Org Graph walked by <code>inspect_org</code> — reporting lines, team states, team files, and mirrored direct messages.
+    </div>
+  </div>
+  <div class="flex" style="gap: 8px;">
+    <a href="/api/org" target="_blank" class="btn btn-sm">JSON Snapshot</a>
+    <button class="btn btn-sm btn-primary" onclick="location.reload()">Refresh</button>
+  </div>
+</div>
+
+<div class="grid-4" style="margin-bottom: 16px;">
+  <div class="card" style="margin-bottom: 0;">
+    <div class="stat-label">Active Teams</div>
+    <div class="stat-value">{{ org.summary.active_teams }}</div>
+  </div>
+  <div class="card" style="margin-bottom: 0;">
+    <div class="stat-label">Active Members</div>
+    <div class="stat-value">{{ org.summary.active_members }}</div>
+    {% if org.summary.pending_spawns %}
+      <div class="muted" style="font-size: 12px;">+ {{ org.summary.pending_spawns }} spawning</div>
+    {% endif %}
+  </div>
+  <div class="card" style="margin-bottom: 0;">
+    <div class="stat-label">Team Files</div>
+    <div class="stat-value">{{ org.summary.total_artifacts }}</div>
+  </div>
+  <div class="card" style="margin-bottom: 0;">
+    <div class="stat-label">Mirrored DM Threads</div>
+    <div class="stat-value">{{ org.summary.dm_threads }}</div>
+    {% if org.summary.bot_to_bot_dms %}
+      <div class="muted" style="font-size: 12px;">{{ org.summary.bot_to_bot_dms }} bot-to-bot</div>
+    {% endif %}
+  </div>
+</div>
+
+{% macro render_team(team, depth=0) %}
+<div class="card" style="margin-left: {{ depth * 22 }}px; border-left: 3px solid {% if depth == 0 %}var(--accent){% elif depth == 1 %}var(--purple){% else %}var(--green){% endif %};">
+  <div class="card-header" style="margin-bottom: 8px;">
+    <div>
+      <a href="/teams/{{ team.id }}" style="font-weight: 700; font-size: 15px;">{{ team.channel }}</a>
+      <span class="badge badge-{{ team.status }}" style="margin-left: 6px;">{{ team.status }}</span>
+      {% if team.solo %}<span class="badge" style="margin-left: 4px;">solo</span>{% endif %}
+      {% if team.created_by_handle %}
+        <span class="muted" style="font-size: 12px; margin-left: 8px;">created by @{{ team.created_by_handle }}</span>
+      {% endif %}
+    </div>
+    <div class="muted mono" style="font-size: 11px;">/{{ team.slug }}/</div>
+  </div>
+
+  {% if team.goal %}
+    <div class="muted" style="font-size: 13px; margin-bottom: 10px;">{{ team.goal }}</div>
+  {% endif %}
+
+  {% if team.members or team.pending_spawns %}
+    <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px;">
+      {% for m in team.members %}
+        <div class="roster-card" style="padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <div>
+              <strong>@{{ m.handle }}</strong>
+              <span class="muted">— {{ m.name }}</span>
+              {% if m.role_title %}<span class="muted" style="font-size: 12px;">({{ m.role_title }})</span>{% endif %}
+              {% for r in m.roles %}
+                <span class="badge" style="margin-left: 4px;">{{ r }}</span>
+              {% endfor %}
+            </div>
+            <div style="display: flex; gap: 6px; align-items: center;">
+              <span class="muted mono" style="font-size: 11px;">{{ m.machine_label }}</span>
+              {% if m.machine_lifecycle != 'persistent' %}<span class="badge">tmp</span>{% endif %}
+              <span class="badge badge-{{ m.agent_state }}">{{ m.agent_state }}</span>
+            </div>
+          </div>
+          <div class="muted" style="font-size: 12px; margin-top: 4px;">
+            {% if m.reports_to_handle %}
+              Reports to <strong>@{{ m.reports_to_handle }}</strong>
+              {% if m.report_channel %} via <code>{{ m.report_channel }}</code>{% endif %}
+            {% else %}
+              Top-level / reports to operator
+            {% endif %}
+            {% if m.local_note %} · Note: {{ m.local_note }}{% endif %}
+          </div>
+        </div>
+        {% for sub in m.sub_teams %}
+          {{ render_team(sub, depth + 1) }}
+        {% endfor %}
+      {% endfor %}
+
+      {% for p in team.pending_spawns %}
+        <div class="roster-card" style="padding: 8px 10px; border: 1px dashed var(--border); border-radius: 6px;">
+          <strong>{{ p.character_name }}</strong>
+          <span class="badge badge-queued" style="margin-left: 6px;">spawning {{ p.hostname }}</span>
+          {% if p.reports_to_handle %}
+            <span class="muted" style="font-size: 12px; margin-left: 8px;">
+              reports to @{{ p.reports_to_handle }}{% if p.report_channel %} via {{ p.report_channel }}{% endif %}
+            </span>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="muted" style="font-size: 12px; margin-bottom: 8px;">No active members.</div>
+  {% endif %}
+
+  {% if team.artifacts %}
+    <div style="border-top: 1px solid var(--border); padding-top: 8px; margin-top: 6px;">
+      <div class="muted" style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px;">
+        Team Files ({{ team.artifacts|length }})
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+        {% for a in team.artifacts %}
+          <a href="{{ a.url }}" target="_blank" class="badge" style="color: var(--accent);">
+            {{ a.canonical_path }} · {{ a.size_human }} · r{{ a.revision }}
+          </a>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+</div>
+{% endmacro %}
+
+<div class="grid-2" style="grid-template-columns: 1.45fr 1fr; align-items: start;">
+  <div>
+    <h2 style="font-size: 15px; margin: 0 0 10px 0;">Team &amp; Reporting Hierarchy</h2>
+    {% if org.roots %}
+      {% for root in org.roots %}
+        {{ render_team(root, 0) }}
+      {% endfor %}
+    {% else %}
+      <div class="card">
+        <div class="muted">No active teams yet. Create a team on the <a href="/">Teams</a> page or assign a character with <code>swarm_manage</code>.</div>
+      </div>
+    {% endif %}
+  </div>
+
+  <div>
+    <h2 style="font-size: 15px; margin: 0 0 10px 0;">Mirrored Direct Messages (Bot-to-Bot &amp; Agent DMs)</h2>
+    {% if org.dms %}
+      {% for dm in org.dms %}
+        <div class="card">
+          <div class="card-header" style="margin-bottom: 8px;">
+            <div>
+              <strong>{{ dm.title }}</strong>
+              {% if dm.bot_to_bot %}
+                <span class="badge badge-queued" style="margin-left: 6px;">bot-to-bot</span>
+              {% else %}
+                <span class="badge" style="margin-left: 6px;">human-bot</span>
+              {% endif %}
+            </div>
+            <span class="muted mono" style="font-size: 11px;">{{ dm.participants|join(', ') }}</span>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto;">
+            {% for msg in dm.messages %}
+              <div class="chat-msg {{ 'agent' if msg.is_bot else 'operator' }}" style="padding: 7px 10px;">
+                <div class="chat-meta">
+                  <strong>@{{ msg.username }}</strong>
+                </div>
+                <div style="white-space: pre-wrap; word-break: break-word;">{{ msg.content }}</div>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+      {% endfor %}
+    {% else %}
+      <div class="card">
+        <div class="muted">No mirrored direct messages yet. Bot-to-bot check-ins and human DMs appear here automatically.</div>
+      </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

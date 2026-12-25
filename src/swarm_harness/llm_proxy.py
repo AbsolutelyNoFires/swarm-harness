@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -49,32 +50,49 @@ class _ActiveLease:
     callsign: str | None
     acquired_at: float
     last_activity_at: float
+    last_activity_mono: float
     step_index: int = 0
     in_flight: bool = False
+    revoked: bool = False  # its machine left mid-call; release as soon as the call ends
+    background: bool = False  # idle chat, which doesn't count as work
     crunch_started_at: float | None = None
     step_lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
 
 
 @dataclasses.dataclass
 class _Waiter:
-    priority: int  # 0 = high (@mention/operator), 1 = normal
-    seq: int
     turn_id: str
     machine_id: str | None
     team_id: str | None
     assignment_id: str | None
     callsign: str | None
     enqueued_at: float
+    last_seen_at: float
+    listeners: int = 0  # requests currently blocked on this waiter
     event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
-    granted: bool = False
+    cancelled: bool = False
+
+
+class TurnCancelled(LLMProxyError):
+    """The turn was taken out of the GPU queue, e.g. because its machine was unassigned."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Turn was removed from the GPU queue", status_code=409, error_type="turn_cancelled"
+        )
+
+
+# A queued turn whose spoke has stopped asking about it is dropped after this long
+WAITER_STALE_SECONDS = 45.0
 
 
 class GPUTurnScheduler:
-    """Sequential (or bounded-concurrency) GPU scheduler with turn-affinity leases.
+    """First-come-first-served GPU scheduler with turn-affinity leases.
 
     Keeps a single agent's multi-step tool loop (`tool -> tool -> chat -> end`) sticky
     on the GPU so its KV-cache prefix stays hot across steps, while automatically
     yielding an idle lease after `lease_idle_yield_seconds` if another agent is waiting.
+    An agent that lost its lease this way rejoins at the back of the queue.
     """
 
     def __init__(self, event_bus: EventBus | None = None) -> None:
@@ -82,7 +100,7 @@ class GPUTurnScheduler:
         self._state_lock = asyncio.Lock()
         self._active: dict[str, _ActiveLease] = {}
         self._waiters: list[_Waiter] = []
-        self._waiter_seq = 0
+        self._last_work_at = float("-inf")
         self._reaper_task: asyncio.Task[None] | None = None
         self._lease_idle_yield_seconds: float = 30.0
         self._max_concurrent: int = 1
@@ -124,30 +142,75 @@ class GPUTurnScheduler:
             await self.reap_idle_leases()
 
     async def reap_idle_leases(self) -> list[str]:
-        """Yield idle leases that have exceeded the idle grace window when waiters exist."""
-        yielded: list[str] = []
+        """Yield expired idle leases to waiting turns. Returns the turns that lost theirs."""
         async with self._state_lock:
             if not self._waiters:
-                return yielded
-            now = time.monotonic()
-            for tid, lease in list(self._active.items()):
-                if (
-                    not lease.in_flight
-                    and (now - lease.last_activity_at) >= self._lease_idle_yield_seconds
-                ):
-                    self._active.pop(tid, None)
-                    yielded.append(tid)
-            if yielded:
-                self._dispatch_waiters_locked()
-        if yielded:
+                return []
+            before = len(self._waiters)
+            yielded = self._dispatch_locked()
+            changed = bool(yielded) or len(self._waiters) != before
+        if changed:
             self._publish_status()
         return yielded
 
-    def _dispatch_waiters_locked(self) -> None:
-        """Promote highest-priority waiters while capacity is available."""
-        self._waiters.sort(key=lambda w: (w.priority, w.seq))
-        now_wall = time.time()
-        now_mono = time.monotonic()
+    def _end_lease_locked(self, turn_id: str) -> bool:
+        lease = self._active.pop(turn_id, None)
+        if lease and not lease.background:
+            self._last_work_at = time.monotonic()
+        return lease is not None
+
+    @property
+    def has_waiting(self) -> bool:
+        return bool(self._waiters)
+
+    async def try_acquire_idle(
+        self, turn_id: str, *, callsign: str, quiet_seconds: float = 0.0
+    ) -> bool:
+        """Take the GPU for idle chat, without ever queueing for it.
+
+        Only succeeds if nobody is using or waiting for the GPU, and nobody has been for
+        `quiet_seconds`. The holder should give up its turn once `has_waiting` is true.
+        """
+        async with self._state_lock:
+            now = time.monotonic()
+            if (
+                self._global_paused
+                or self._active
+                or self._waiters
+                or now - self._last_work_at < quiet_seconds
+            ):
+                return False
+            self._active[turn_id] = _ActiveLease(
+                turn_id=turn_id,
+                machine_id=None,
+                team_id=None,
+                assignment_id=None,
+                callsign=callsign,
+                acquired_at=time.time(),
+                last_activity_at=time.time(),
+                last_activity_mono=now,
+                background=True,
+            )
+        self._publish_status()
+        return True
+
+    def _dispatch_locked(self) -> list[str]:
+        """Give free capacity to waiting turns in arrival order."""
+        now = time.monotonic()
+        self._waiters = [
+            w
+            for w in self._waiters
+            if w.listeners or now - w.last_seen_at < WAITER_STALE_SECONDS
+        ]
+        yielded: list[str] = []
+        if self._waiters:
+            for tid, lease in list(self._active.items()):
+                if (
+                    not lease.in_flight
+                    and now - lease.last_activity_mono >= self._lease_idle_yield_seconds
+                ):
+                    self._end_lease_locked(tid)
+                    yielded.append(tid)
         while self._waiters and len(self._active) < self._max_concurrent:
             waiter = self._waiters.pop(0)
             self._active[waiter.turn_id] = _ActiveLease(
@@ -156,11 +219,93 @@ class GPUTurnScheduler:
                 team_id=waiter.team_id,
                 assignment_id=waiter.assignment_id,
                 callsign=waiter.callsign,
-                acquired_at=now_wall,
-                last_activity_at=now_mono,
+                acquired_at=time.time(),
+                last_activity_at=time.time(),
+                last_activity_mono=now,
             )
-            waiter.granted = True
             waiter.event.set()
+        return yielded
+
+    async def _wait_for_lease(
+        self,
+        turn_id: str,
+        *,
+        machine_id: str | None,
+        team_id: str | None,
+        assignment_id: str | None,
+        callsign: str | None,
+        timeout: float | None,
+    ) -> _ActiveLease | None:
+        """Join the queue (or keep an existing place) and wait. None if `timeout` runs out."""
+        async with self._state_lock:
+            if lease := self._active.get(turn_id):
+                lease.last_activity_at = time.time()
+                lease.last_activity_mono = time.monotonic()
+                return lease
+            waiter = next((w for w in self._waiters if w.turn_id == turn_id), None)
+            if waiter is None:
+                waiter = _Waiter(
+                    turn_id=turn_id,
+                    machine_id=machine_id,
+                    team_id=team_id,
+                    assignment_id=assignment_id,
+                    callsign=callsign,
+                    enqueued_at=time.time(),
+                    last_seen_at=time.monotonic(),
+                )
+                self._waiters.append(waiter)
+            waiter.listeners += 1
+            self._dispatch_locked()
+        self._publish_status()
+
+        try:
+            async with asyncio.timeout(timeout):
+                await waiter.event.wait()
+        except TimeoutError:
+            pass  # keeps its place in the queue for the next poll
+        except BaseException:
+            async with self._state_lock:
+                if waiter in self._waiters:
+                    if waiter.listeners == 1:
+                        self._waiters.remove(waiter)
+                elif not waiter.cancelled and waiter.listeners == 1:
+                    self._end_lease_locked(turn_id)
+                    self._dispatch_locked()
+            self._publish_status()
+            raise
+        finally:
+            waiter.listeners -= 1
+            waiter.last_seen_at = time.monotonic()
+
+        async with self._state_lock:
+            if waiter.cancelled:
+                raise TurnCancelled()
+            lease = self._active.get(turn_id)
+            if lease:
+                lease.last_activity_at = time.time()
+                lease.last_activity_mono = time.monotonic()
+            return lease
+
+    async def request_turn(
+        self,
+        *,
+        turn_id: str,
+        machine_id: str | None = None,
+        team_id: str | None = None,
+        assignment_id: str | None = None,
+        callsign: str | None = None,
+        timeout: float,
+    ) -> bool:
+        """Wait up to `timeout` for the GPU. Call again if False; the turn keeps its place."""
+        lease = await self._wait_for_lease(
+            turn_id,
+            machine_id=machine_id,
+            team_id=team_id,
+            assignment_id=assignment_id,
+            callsign=callsign,
+            timeout=timeout,
+        )
+        return lease is not None
 
     async def acquire_step(
         self,
@@ -171,73 +316,25 @@ class GPUTurnScheduler:
         team_id: str | None = None,
         assignment_id: str | None = None,
         callsign: str | None = None,
-        priority: int = 1,
     ) -> _ActiveLease:
         """Acquire the GPU lease (reusing existing turn lease if held) and step lock."""
-        waiter: _Waiter | None = None
-        async with self._state_lock:
-            # First reap any idle leases immediately if someone else is waiting or we need a slot
-            if turn_id not in self._active and len(self._active) >= self._max_concurrent:
-                now_mono = time.monotonic()
-                for tid, existing in list(self._active.items()):
-                    if (
-                        not existing.in_flight
-                        and (now_mono - existing.last_activity_at)
-                        >= self._lease_idle_yield_seconds
-                    ):
-                        self._active.pop(tid, None)
-
-            if turn_id in self._active:
-                lease = self._active[turn_id]
-            elif len(self._active) < self._max_concurrent:
-                now_wall = time.time()
-                now_mono = time.monotonic()
-                lease = _ActiveLease(
-                    turn_id=turn_id,
-                    machine_id=machine_id,
-                    team_id=team_id,
-                    assignment_id=assignment_id,
-                    callsign=callsign,
-                    acquired_at=now_wall,
-                    last_activity_at=now_mono,
-                )
-                self._active[turn_id] = lease
-            else:
-                self._waiter_seq += 1
-                waiter = _Waiter(
-                    priority=priority,
-                    seq=self._waiter_seq,
-                    turn_id=turn_id,
-                    machine_id=machine_id,
-                    team_id=team_id,
-                    assignment_id=assignment_id,
-                    callsign=callsign,
-                    enqueued_at=time.time(),
-                )
-                self._waiters.append(waiter)
-                self._waiters.sort(key=lambda w: (w.priority, w.seq))
-
-        if waiter is not None:
-            self._publish_status()
-            try:
-                await waiter.event.wait()
-            except BaseException:
-                async with self._state_lock:
-                    if waiter in self._waiters:
-                        self._waiters.remove(waiter)
-                    elif waiter.granted and turn_id in self._active:
-                        self._active.pop(turn_id, None)
-                        self._dispatch_waiters_locked()
-                self._publish_status()
-                raise
-            async with self._state_lock:
-                lease = self._active[turn_id]
+        lease = None
+        while lease is None:
+            lease = await self._wait_for_lease(
+                turn_id,
+                machine_id=machine_id,
+                team_id=team_id,
+                assignment_id=assignment_id,
+                callsign=callsign,
+                timeout=None,
+            )
 
         await lease.step_lock.acquire()
         lease.in_flight = True
         lease.step_index = step_index
         lease.crunch_started_at = time.time()
-        lease.last_activity_at = time.monotonic()
+        lease.last_activity_at = lease.crunch_started_at
+        lease.last_activity_mono = time.monotonic()
         self._publish_status()
         return lease
 
@@ -260,40 +357,54 @@ class GPUTurnScheduler:
 
         lease.in_flight = False
         lease.crunch_started_at = None
-        lease.last_activity_at = time.monotonic()
+        lease.last_activity_at = time.time()
+        lease.last_activity_mono = time.monotonic()
         if lease.step_lock.locked():
             lease.step_lock.release()
 
-        if release_turn:
+        if release_turn or lease.revoked:
             await self.release_turn(lease.turn_id)
         else:
             self._publish_status()
 
     async def release_turn(self, turn_id: str) -> bool:
-        """Explicitly release a turn lease and wake the next queued turn."""
-        removed = False
+        """Release a turn's lease, or its place in the queue, and start the next turn."""
         async with self._state_lock:
-            if turn_id in self._active:
-                self._active.pop(turn_id, None)
-                removed = True
-                self._dispatch_waiters_locked()
+            removed = self._end_lease_locked(turn_id)
+            removed |= self._cancel_waiters_locked(lambda w: w.turn_id == turn_id) > 0
+            self._dispatch_locked()
         if removed:
             self._publish_status()
         return removed
 
-    async def release_machine_turns(self, machine_id: str) -> int:
-        """Release any leases/waiters belonging to a disconnected or unassigned machine."""
-        count = 0
+    def _cancel_waiters_locked(self, match: Callable[[_Waiter], bool]) -> int:
+        gone = [w for w in self._waiters if match(w)]
+        self._waiters = [w for w in self._waiters if not match(w)]
+        for waiter in gone:
+            waiter.cancelled = True
+            waiter.event.set()
+        return len(gone)
+
+    async def release_machine_turns(self, machine_id: str, *, keep_queued: bool = False) -> int:
+        """Release what a disconnected or unassigned machine holds.
+
+        A call already running on the GPU finishes first. With keep_queued, queued turns
+        keep their place so a brief reconnect does not cost one; if the spoke never comes
+        back they go stale.
+        """
         async with self._state_lock:
+            count = 0
             for tid, lease in list(self._active.items()):
-                if lease.machine_id == machine_id and not lease.in_flight:
-                    self._active.pop(tid, None)
+                if lease.machine_id != machine_id:
+                    continue
+                if lease.in_flight:
+                    lease.revoked = lease.revoked or not keep_queued
+                else:
+                    self._end_lease_locked(tid)
                     count += 1
-            before = len(self._waiters)
-            self._waiters = [w for w in self._waiters if w.machine_id != machine_id]
-            count += before - len(self._waiters)
-            if count:
-                self._dispatch_waiters_locked()
+            if not keep_queued:
+                count += self._cancel_waiters_locked(lambda w: w.machine_id == machine_id)
+            self._dispatch_locked()
         if count:
             self._publish_status()
         return count
@@ -332,7 +443,6 @@ class GPUTurnScheduler:
                     turn_id=w.turn_id,
                     machine_id=w.machine_id,
                     callsign=w.callsign,
-                    priority=w.priority,
                     enqueued_at=w.enqueued_at,
                 )
                 for w in self._waiters
@@ -350,8 +460,6 @@ class GPUTurnScheduler:
 
 class LLMProxyService:
     """Proxies OpenAI-compatible chat completions from Spokes to the local/remote LLM."""
-
-    SPOKE_TOOL_NAMES = {"bash", "memory", "send_chat", "end_turn"}
 
     def __init__(
         self,
@@ -449,6 +557,14 @@ class LLMProxyService:
             except (TypeError, ValueError):
                 return None
         return None
+
+    def cached_model(self, cfg: HubConfig) -> str:
+        """Return configured or recently auto-detected model ID without network I/O."""
+        explicit = cfg.llm_model.strip()
+        if explicit:
+            return explicit
+        cached = self._detected_model_cache.get(cfg.llm_base_url.rstrip("/"))
+        return cached[0] if cached else ""
 
     async def _resolve_effective_model(
         self, cfg: HubConfig, requested_model: str
@@ -565,11 +681,10 @@ class LLMProxyService:
         team_id: str | None = None,
         assignment_id: str | None = None,
         machine_id: str | None = None,
-        personality_id: str | None = None,
+        character_id: str | None = None,
         callsign: str | None = None,
         turn_id: str | None = None,
         step_index: int = 1,
-        priority: int = 1,
         release_after: bool = False,
         ephemeral_lease: bool = False,
         bypass_pause: bool = False,
@@ -657,7 +772,6 @@ class LLMProxyService:
             team_id=team_id,
             assignment_id=assignment_id,
             callsign=callsign,
-            priority=priority,
         )
 
         await self._publish_assignment_state(
@@ -716,7 +830,11 @@ class LLMProxyService:
             msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
 
             thinking_text, clean_content = extract_thinking_and_content(msg)
-            allowed = self.SPOKE_TOOL_NAMES if request_body.get("tools") else None
+            allowed = {
+                str((t.get("function") or {}).get("name"))
+                for t in request_body.get("tools") or []
+                if isinstance(t, dict)
+            } or None
             parsed_tool_calls, from_native = extract_tool_calls(
                 msg,
                 clean_content,
@@ -729,7 +847,7 @@ class LLMProxyService:
                 team_id=team_id,
                 assignment_id=assignment_id,
                 machine_id=machine_id,
-                personality_id=personality_id,
+                character_id=character_id,
                 callsign=callsign,
                 turn_id=effective_turn_id,
                 step_index=step_index,
@@ -795,6 +913,7 @@ class LLMProxyService:
                 "turn_id": effective_turn_id,
                 "step_index": step_index,
                 "format_mode": fmt_mode,
+                "finish_reason": enriched_choices[0].get("finish_reason"),
                 "thinking_text": thinking_text,
                 "prompt_tokens": usage_info["prompt_tokens"],
                 "completion_tokens": usage_info["completion_tokens"],
@@ -809,7 +928,7 @@ class LLMProxyService:
                 team_id=team_id,
                 assignment_id=assignment_id,
                 machine_id=machine_id,
-                personality_id=personality_id,
+                character_id=character_id,
                 callsign=callsign,
                 turn_id=effective_turn_id,
                 step_index=step_index,
@@ -832,7 +951,7 @@ class LLMProxyService:
                 team_id=team_id,
                 assignment_id=assignment_id,
                 machine_id=machine_id,
-                personality_id=personality_id,
+                character_id=character_id,
                 callsign=callsign,
                 turn_id=effective_turn_id,
                 step_index=step_index,

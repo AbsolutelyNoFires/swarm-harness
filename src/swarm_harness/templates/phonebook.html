@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% from "_mattermost.html" import mm_badge, mm_button %}
+{% block title %}Phone Book — Swarm Harness{% endblock %}
+
+{% block content %}
+<div class="card">
+  <div class="card-header">
+    <h2 class="card-title">Phone Book ({{ characters|length }})</h2>
+    <div class="flex-wrap">
+      <button class="btn btn-sm" id="btn-import">Import card</button>
+      <button class="btn btn-sm" id="btn-generate">Draft with LLM</button>
+      <button class="btn btn-sm btn-primary" id="btn-new">New character</button>
+      <input type="file" id="import-file" accept=".png,.json,image/png,application/json" hidden />
+    </div>
+  </div>
+  <p class="muted">Bind a character to a machine on its own here, or as a team member from a team page. Cloning forks an independent copy with its own memories.</p>
+</div>
+
+<div class="grid-2">
+  {% for c in characters %}
+  <article class="card" data-id="{{ c.id }}" data-name="{{ c.name }}">
+    <div class="flex" style="align-items:flex-start;">
+      <img class="avatar" src="/avatars/{{ c.id }}.png?v={{ c.updated_at }}" alt="" />
+      <div style="flex:1; min-width:0;">
+        <strong>{{ c.name }}</strong>
+        {% if c.role_title %}<div class="muted">{{ c.role_title }}</div>{% endif %}
+        <div class="flex-wrap mt-2">
+          {% if c.active_machine_id %}
+            <span class="badge badge-busy">on {{ c.active_machine_label }}</span>
+          {% else %}
+            <span class="badge">machineless</span>
+          {% endif %}
+          {{ mm_badge(c, mm_status) }}
+          {% for r in c.roles %}<span class="badge badge-active">{{ r }}</span>{% endfor %}
+          {% if clone_counts[c.id] %}<a class="badge badge-queued" href="/clones">{{ clone_counts[c.id] }} live clone{{ '' if clone_counts[c.id] == 1 else 's' }}</a>{% endif %}
+          {% for t in c.tags %}<span class="badge">{{ t }}</span>{% endfor %}
+        </div>
+      </div>
+    </div>
+    <div class="muted mt-2 clamp">{{ c.persona_prompt }}</div>
+
+    <details class="mt-2">
+      <summary>Memories ({{ mem_map[c.id]|length }})</summary>
+      {% for mem in mem_map[c.id] %}
+      <div class="event-item mt-2 flex" style="justify-content:space-between;">
+        <div><strong class="mono">{{ mem.key }}</strong>: {{ mem.value }}</div>
+        <button class="btn btn-sm btn-danger" data-action="forget" data-memory="{{ mem.id }}" aria-label="Delete memory {{ mem.key }}">x</button>
+      </div>
+      {% else %}
+      <div class="muted mt-2">No saved memories yet.</div>
+      {% endfor %}
+      <form class="flex mt-2" data-form="memory">
+        <input name="key" required placeholder="key" aria-label="Memory key" style="max-width:160px;" />
+        <input name="value" required placeholder="value" aria-label="Memory value" />
+        <button type="submit" class="btn btn-sm btn-primary">Save</button>
+      </form>
+    </details>
+
+    <div class="flex-wrap mt-3">
+      <button class="btn btn-sm" data-action="edit">Edit</button>
+      <button class="btn btn-sm" data-action="clone">Clone</button>
+      {% if c.active_assignment_id %}
+      <button class="btn btn-sm" data-action="unbind" data-assignment="{{ c.active_assignment_id }}" data-machine="{{ c.active_machine_label }}">Unbind</button>
+      {% elif free_machines %}
+      <button class="btn btn-sm" data-action="bind">Bind to machine</button>
+      {% endif %}
+      {{ mm_button(c) }}
+      <a class="btn btn-sm" href="/api/characters/{{ c.id }}/export?format=png" title="SillyTavern PNG, without memories">Export PNG</a>
+      <a class="btn btn-sm" href="/api/characters/{{ c.id }}/export" title="JSON backup, including memories">Backup</a>
+      <button class="btn btn-sm btn-danger" data-action="delete">Delete</button>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+<dialog id="editor">
+  <form id="editor-form">
+    <h2 class="card-title mb-2" id="editor-title">New character</h2>
+    <div class="grid-2">
+      <div class="form-row"><label for="f-name">Name</label><input id="f-name" name="name" required maxlength="120" /></div>
+      <div class="form-row"><label for="f-display">Display name</label><input id="f-display" name="display_name" maxlength="120" /></div>
+      <div class="form-row"><label for="f-role">Role title</label><input id="f-role" name="role_title" maxlength="160" /></div>
+      <div class="form-row"><label for="f-tags">Tags (comma-separated)</label><input id="f-tags" name="tags" /></div>
+    </div>
+    <div class="form-row"><label for="f-prompt">Working prompt (used on a machine; blank uses the card text below)</label><textarea id="f-prompt" name="system_prompt" rows="5"></textarea></div>
+    <div class="form-row">
+      <label>Role permissions (<a href="/roles" target="_blank">manage role &amp; tool instructions</a>)</label>
+      {% for r in roles %}
+      <label class="check">
+        <input type="checkbox" name="roles" value="{{ r.id }}" />
+        <strong>{{ r.display_name }}</strong> (<code>{{ r.id }}</code>): {{ r.description }}
+        <a href="/roles#{{ r.id }}" target="_blank" style="font-size:11px; margin-left:4px;">edit →</a>
+      </label>
+      {% endfor %}
+    </div>
+    <div class="form-row">
+      <label>Skills</label>
+      <div id="skills"></div>
+      <button type="button" class="btn btn-sm" id="btn-add-skill">Add skill</button>
+    </div>
+
+    <details class="form-row">
+      <summary>SillyTavern card</summary>
+      <div class="form-row mt-2"><label for="f-desc">Description</label><textarea id="f-desc" name="card_description" rows="4"></textarea></div>
+      <div class="form-row"><label for="f-pers">Personality</label><textarea id="f-pers" name="card_personality" rows="3"></textarea></div>
+      <div class="form-row"><label for="f-scen">Scenario</label><textarea id="f-scen" name="card_scenario" rows="2"></textarea></div>
+      <div class="form-row"><label for="f-first">First message</label><textarea id="f-first" name="card_first_mes" rows="2"></textarea></div>
+      <div class="form-row"><label for="f-ex">Example messages</label><textarea id="f-ex" name="card_mes_example" rows="4"></textarea></div>
+      <div class="form-row"><label for="f-csys">Card system prompt</label><textarea id="f-csys" name="card_system_prompt" rows="2"></textarea></div>
+      <div class="form-row"><label for="f-post">Post-history instructions</label><textarea id="f-post" name="card_post_history_instructions" rows="2"></textarea></div>
+      <div class="form-row"><label for="f-notes">Creator notes</label><textarea id="f-notes" name="card_creator_notes" rows="2"></textarea></div>
+    </details>
+
+    <details class="form-row">
+      <summary>Idle chat</summary>
+      <p class="muted">Applies only while the character has no machine. Saved now; used once the Lounge is built.</p>
+      <label class="check"><input type="checkbox" name="enabled" /> Take part in idle chat</label>
+      <div class="grid-2 mt-2">
+        {% for name, label, max, step in [
+          ("chattiness", "Chattiness", 1, 0.05),
+          ("energy_regen_per_min", "Energy regained per minute", 200, 1),
+          ("energy_threshold", "Energy needed to speak", 100, 1),
+          ("reply_cooldown_seconds", "Reply cooldown (seconds)", 3600, 5)
+        ] %}
+        <div class="form-row">
+          <label for="f-{{ name }}">{{ label }}: <output data-for="{{ name }}"></output></label>
+          <input id="f-{{ name }}" type="range" name="{{ name }}" min="{{ 1 if name == 'energy_threshold' else 0 }}" max="{{ max }}" step="{{ step }}" />
+        </div>
+        {% endfor %}
+      </div>
+    </details>
+
+    <div class="form-row"><label for="f-avatar">Avatar image</label><input id="f-avatar" type="file" name="avatar" accept="image/*" /></div>
+    <div class="flex">
+      <button type="submit" class="btn btn-primary">Save</button>
+      <button type="button" class="btn" data-close>Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cloner">
+  <form id="clone-form">
+    <h2 class="card-title mb-2" id="clone-title"></h2>
+    <p class="muted">Copies the prompt, skills, roles and current memories. It gets its own Mattermost handle and no channels.</p>
+    <div class="form-row"><label for="c-name">Name (blank for a themed one)</label><input id="c-name" name="name" maxlength="120" /></div>
+    <div class="form-row"><label for="c-theme">Name theme</label>
+      <select id="c-theme" name="theme">{% for t in themes %}<option {% if t == default_theme %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></div>
+    <div class="form-row"><label for="c-note">Note</label><input id="c-note" name="note" placeholder="What is this clone for?" /></div>
+    <div class="flex"><button type="submit" class="btn btn-primary">Clone</button><button type="button" class="btn" data-close>Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="binder">
+  <form id="bind-form">
+    <h2 class="card-title mb-2" id="bind-title"></h2>
+    <p class="muted">It moves in with its memories and can run commands there. Talk to it by direct message or mention in Mattermost. Unbinding keeps both the machine and the memories.</p>
+    <div class="form-row"><label for="b-machine">Machine</label>
+      <select id="b-machine" name="machine_id" required>{% for m in free_machines %}<option value="{{ m.id }}">{{ m.label or m.hostname }} ({{ m.status }})</option>{% endfor %}</select></div>
+    <div class="form-row"><label for="b-goal">Standing task (optional; it starts on this at once)</label><textarea id="b-goal" name="goal" rows="3"></textarea></div>
+    <div class="flex"><button type="submit" class="btn btn-primary">Bind</button><button type="button" class="btn" data-close>Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="generator">
+  <form id="generate-form">
+    <h2 class="card-title mb-2">Draft with LLM</h2>
+    <p class="muted">Uses the shared GPU queue. You can edit the draft before saving it.</p>
+    <div class="form-row"><label for="g-prompt">Who are they?</label><textarea id="g-prompt" name="prompt" rows="4" required placeholder="A grumpy chef who loves regional pasta"></textarea></div>
+    <div class="form-row"><label for="g-style">Style hint (optional)</label><input id="g-style" name="style_hint" /></div>
+    <div class="flex"><button type="submit" class="btn btn-primary">Draft</button><button type="button" class="btn" data-close>Cancel</button></div>
+  </form>
+</dialog>
+{% endblock %}
+
+{% block scripts %}<script src="/static/phonebook.js"></script>{% endblock %}

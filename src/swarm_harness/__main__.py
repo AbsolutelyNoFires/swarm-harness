@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
+import re
 
 import uvicorn
 
 from swarm_harness.config import EnvSettings
+
+
+def _hide_tokens(record: logging.LogRecord) -> bool:
+    """Spokes connect with their token in the address, which uvicorn logs."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            re.sub(r"token=[^&\s\"]+", "token=...", a) if isinstance(a, str) else a
+            for a in record.args
+        )
+    return True
 
 
 def main() -> None:
@@ -36,12 +48,18 @@ def main() -> None:
     if args.public_url:
         os.environ["SH_PUBLIC_URL"] = args.public_url
 
+    logging.basicConfig(format="%(levelname)s %(name)s: %(message)s", level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.error").addFilter(_hide_tokens)
     uvicorn.run(
         "swarm_harness.app:create_app",
         factory=True,
         host=args.host,
         port=args.port,
         reload=args.reload,
+        log_config=None,
+        access_log=False,  # every Spoke asks for its turn over HTTP; /history has the details
+        timeout_graceful_shutdown=5,  # open pages and Spokes would hold it up for good
     )
 
 

@@ -85,6 +85,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+WorkingDirectory=/root
 ExecStart=/usr/bin/env python3 /opt/swarm-spoke/swarm_spoke.py --config /etc/swarm-spoke/config.json
 Restart=always
 RestartSec=3

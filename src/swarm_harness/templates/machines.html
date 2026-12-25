@@ -95,7 +95,7 @@
             <a href="/teams/{{ m.current_team_id }}"><strong>{{ m.current_team_name }}</strong></a>
             <div class="mono muted" style="font-size:11px;">@{{ m.current_callsign }}</div>
           {% else %}
-            <span class="badge badge-online">Unassigned Pool</span>
+            {% if m.pending_destroy or m.lifecycle != 'persistent' %}<span class="badge badge-busy">being destroyed</span>{% else %}<span class="badge badge-online">Unassigned Pool</span>{% endif %}
           {% endif %}
         </td>
         <td>
@@ -122,6 +122,31 @@
     <p class="muted">No machines enrolled yet. Run the one-liner above on a VM/device or push-deploy via SSH.</p>
   {% endif %}
 </div>
+
+{% if temp_machines %}
+<div class="card">
+  <h2 class="card-title mb-2">Temporary Machines ({{ temp_machines|length }} of {{ cfg.max_temp_machines }})</h2>
+  <table>
+    <thead><tr><th>Container</th><th>For</th><th>State</th><th></th></tr></thead>
+    <tbody>
+      {% for tm in temp_machines %}
+      <tr>
+        <td><strong>{{ tm.hostname }}</strong><div class="mono muted">container {{ tm.vmid }}</div></td>
+        <td><a href="/teams/{{ tm.team_id }}">{{ tm.character_name }}</a></td>
+        <td>
+          <span class="badge {{ {'claimed': 'badge-online', 'pending': 'badge-queued'}.get(tm.status, 'badge-busy') }}">{{ {'claimed': 'in use', 'pending': 'being made', 'destroying': 'being destroyed'}[tm.status] }}</span>
+          {% if tm.error and tm.status != 'claimed' %}<div class="muted">{{ tm.error }}</div>{% endif %}
+        </td>
+        <td>
+          {% if tm.status == 'pending' %}<button class="btn btn-sm" data-temp="{{ tm.id }}">Cancel</button>
+          {% elif tm.status == 'destroying' and tm.error %}<button class="btn btn-sm btn-danger" data-temp="{{ tm.id }}" data-forget="1">Forget</button>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
 
 <!-- Enrollment Tokens -->
 <div class="card">
@@ -162,6 +187,15 @@
 
 {% block scripts %}
 <script>
+document.querySelectorAll("[data-temp]").forEach((button) => {
+  button.addEventListener("click", async () => {
+    const { temp, forget } = button.dataset;
+    if (forget && !confirm("Stop tracking this container? The Hub won't try to destroy it again, so check in Proxmox that it is gone.")) return;
+    await SwarmUI.api(`/api/temp-machines/${temp}${forget ? "?forget=true" : ""}`, { method: "DELETE" });
+    location.reload();
+  });
+});
+
 document.getElementById("ssh-deploy-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const btn = document.getElementById("btn-ssh-deploy");

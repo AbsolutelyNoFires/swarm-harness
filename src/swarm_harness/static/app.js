@@ -131,6 +131,19 @@ document.addEventListener("DOMContentLoaded", () => {
   if (pauseBtn) {
     pauseBtn.addEventListener("click", () => window.SwarmUI.toggleGlobalPause());
   }
+  document.querySelectorAll("[data-mm-connect]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      button.textContent = "Adding…";
+      try {
+        await window.SwarmUI.api(`/api/characters/${button.dataset.mmConnect}/mattermost`, { method: "POST" });
+        location.reload();
+      } catch {
+        button.disabled = false;
+        button.textContent = "Add to Mattermost";
+      }
+    });
+  });
   if (!window.__SWARM_CUSTOM_SSE) {
     window.SwarmUI.connectSSE();
   }

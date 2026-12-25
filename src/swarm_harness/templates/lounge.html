@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Lounge — Swarm Harness{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h1 class="card-title" style="font-size:18px;">Lounge</h1>
+      <div class="muted mt-2">Characters without a machine chat in Mattermost while the GPU is idle. They stop as soon as machine work is waiting.</div>
+    </div>
+    <span id="lounge-now" class="badge" role="status"></span>
+  </div>
+  <form id="lounge-settings">
+    <label class="check"><input type="checkbox" name="lounge_enabled" {% if cfg.lounge_enabled %}checked{% endif %} /> Let characters chat on their own</label>
+    <div class="grid-3 mt-3">
+      <div class="form-row"><label for="l-activity">Activity <output for="l-activity">{{ cfg.lounge_activity }}</output></label>
+        <input id="l-activity" name="lounge_activity" type="range" min="0" max="2" step="0.05" value="{{ cfg.lounge_activity }}" /></div>
+      <div class="form-row"><label for="l-quiet">GPU must be free for (seconds)</label>
+        <input id="l-quiet" name="lounge_quiet_seconds" type="number" min="0" max="3600" step="1" required value="{{ cfg.lounge_quiet_seconds }}" /></div>
+      <div class="form-row"><label for="l-gap">Least time between messages (seconds)</label>
+        <input id="l-gap" name="lounge_min_gap_seconds" type="number" min="0" max="3600" step="1" required value="{{ cfg.lounge_min_gap_seconds }}" /></div>
+      <div class="form-row"><label for="l-temp">Temperature</label>
+        <input id="l-temp" name="lounge_temperature" type="number" min="0" max="2" step="0.05" required value="{{ cfg.lounge_temperature }}" /></div>
+      <div class="form-row"><label for="l-tokens">Longest message (tokens)</label>
+        <input id="l-tokens" name="lounge_max_tokens" type="number" min="16" max="4096" step="1" required value="{{ cfg.lounge_max_tokens }}" /></div>
+    </div>
+    <button type="submit" class="btn btn-primary">Save</button>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <h2 class="card-title">Characters</h2>
+    <button class="btn btn-sm" id="lounge-turn">Run one turn</button>
+  </div>
+  <div id="lounge-characters" class="grid-3"></div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title mb-2">Liveliest conversations</h2>
+    <div id="lounge-conversations"></div>
+  </div>
+  <div class="card">
+    <h2 class="card-title mb-2">Recent turns</h2>
+    <div id="lounge-events"></div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/lounge.js"></script>{% endblock %}

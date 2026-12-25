@@ -262,10 +262,10 @@ async def test_two_spokes_full_lifecycle_and_web_ui(tmp_path):
                 await asyncio.sleep(0.15)
             assert len([m for m in machines if m["status"] == "online"]) == 2
 
-            # Create team & assign both machines with starter personalities
-            personalities = (await client.get("/api/personalities")).json()
-            p_alpha = personalities[0]["id"]
-            p_beta = personalities[1]["id"]
+            # Create team & assign both machines with starter characters
+            characters = (await client.get("/api/characters")).json()
+            p_alpha = characters[0]["id"]
+            p_beta = characters[1]["id"]
 
             team = (
                 await client.post(
@@ -276,11 +276,11 @@ async def test_two_spokes_full_lifecycle_and_web_ui(tmp_path):
 
             await client.post(
                 f"/api/teams/{team['id']}/assignments",
-                json={"machine_id": "vm_e2e_1", "personality_id": p_alpha, "callsign": "alpha"},
+                json={"machine_id": "vm_e2e_1", "character_id": p_alpha, "callsign": "alpha"},
             )
             await client.post(
                 f"/api/teams/{team['id']}/assignments",
-                json={"machine_id": "vm_e2e_2", "personality_id": p_beta, "callsign": "beta"},
+                json={"machine_id": "vm_e2e_2", "character_id": p_beta, "callsign": "beta"},
             )
 
             # Start the team!
@@ -312,7 +312,7 @@ async def test_two_spokes_full_lifecycle_and_web_ui(tmp_path):
 
             # Verify portable memory was synced to Hub for p_alpha
             mems = (
-                await client.get(f"/api/memories?scope=personality&owner_id={p_alpha}")
+                await client.get(f"/api/memories?scope=character&owner_id={p_alpha}")
             ).json()
             assert any(m["key"] == "discovered_marker" and m["value"] == "ALPHA_MARKER_42" for m in mems)
 
@@ -327,7 +327,8 @@ async def test_two_spokes_full_lifecycle_and_web_ui(tmp_path):
             for path in (
                 "/",
                 f"/teams/{team['id']}",
-                "/personalities",
+                "/phonebook",
+                "/clones",
                 "/machines",
                 "/history",
                 "/config",

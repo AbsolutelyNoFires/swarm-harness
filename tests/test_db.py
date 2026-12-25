@@ -5,24 +5,24 @@ from __future__ import annotations
 import pytest
 
 from swarm_harness.db import Database
-from swarm_harness.models import PersonalityCreate, Skill, TeamCreate
+from swarm_harness.models import CharacterCreate, Skill, TeamCreate
 
 
 @pytest.mark.asyncio
-async def test_db_seeds_and_personality_memory_portability(tmp_path):
+async def test_db_seeds_and_character_memory_portability(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     await db.connect()
     try:
-        # Starter personalities & default pool token should be seeded
-        pers_list = await db.list_personalities()
+        # Starter characters & default pool token should be seeded
+        pers_list = await db.list_characters()
         assert len(pers_list) >= 4
         tokens = await db.list_enrollment_tokens()
         assert len(tokens) == 1
         assert not tokens[0].revoked
 
-        # Create custom personality + memories
-        pers = await db.create_personality(
-            PersonalityCreate(
+        # Create custom character + memories
+        pers = await db.create_character(
+            CharacterCreate(
                 name="Dotnet Repro Specialist",
                 role_title="CLR Debugger",
                 system_prompt="You debug .NET crashes.",
@@ -30,7 +30,7 @@ async def test_db_seeds_and_personality_memory_portability(tmp_path):
                 tags=["dotnet"],
             )
         )
-        await db.upsert_memory("personality", pers.id, "sdk_path", "/usr/share/dotnet")
+        await db.upsert_memory("character", pers.id, "sdk_path", "/usr/share/dotnet")
 
         # Enroll two VMs
         m1, tok1 = await db.register_or_update_machine(
@@ -47,11 +47,11 @@ async def test_db_seeds_and_personality_memory_portability(tmp_path):
             TeamCreate(name="ISSUE-1234", goal="Reproduce crash", mode="mission")
         )
         asg1 = await db.create_assignment(
-            team_id=team.id, machine_id=m1.id, personality_id=pers.id
+            team_id=team.id, machine_id=m1.id, character_id=pers.id
         )
         assert asg1.callsign == "dotnet-repro-specialist"
         await db.upsert_memory(
-            "personality", pers.id, "repro_flag", "--gc-stress", updated_by_machine_id=m1.id
+            "character", pers.id, "repro_flag", "--gc-stress", updated_by_machine_id=m1.id
         )
 
         # Dissolve team & destroy vm-01
@@ -59,15 +59,15 @@ async def test_db_seeds_and_personality_memory_portability(tmp_path):
         assert len(released) == 1
         assert await db.delete_machine(m1.id)
 
-        # Memories MUST survive vm-01 destruction and follow personality to vm-02!
-        mems = await db.list_memories("personality", pers.id)
+        # Memories MUST survive vm-01 destruction and follow character to vm-02!
+        mems = await db.list_memories("character", pers.id)
         kv = {m.key: m.value for m in mems}
         assert kv["sdk_path"] == "/usr/share/dotnet"
         assert kv["repro_flag"] == "--gc-stress"
 
         team2 = await db.create_team(TeamCreate(name="Followup", goal="Verify patch"))
         asg2 = await db.create_assignment(
-            team_id=team2.id, machine_id=m2.id, personality_id=pers.id, callsign="repro-v2"
+            team_id=team2.id, machine_id=m2.id, character_id=pers.id, callsign="repro-v2"
         )
         assert asg2.machine_id == m2.id
         assert asg2.callsign == "repro-v2"
@@ -131,12 +131,16 @@ async def test_callsign_word_boundary_and_machine_suffix_on_collision(tmp_path):
     db = Database(str(tmp_path / "cs.db"))
     await db.connect()
     try:
-        pers = await db.create_personality(
-            PersonalityCreate(
-                name="Generalist Operator",
-                system_prompt="Operate Linux machines.",
+        # Same-named cards still need distinct callsigns within a team
+        p1, p2, p3 = [
+            await db.create_character(
+                CharacterCreate(
+                    name="Generalist Operator",
+                    system_prompt="Operate Linux machines.",
+                )
             )
-        )
+            for _ in range(3)
+        ]
         m1, _ = await db.register_or_update_machine(
             machine_id="m_oxn", hostname="oxn", label="oxn"
         )
@@ -148,9 +152,9 @@ async def test_callsign_word_boundary_and_machine_suffix_on_collision(tmp_path):
         )
         team = await db.create_team(TeamCreate(name="Fleet", goal="Setup"))
 
-        a1 = await db.create_assignment(team_id=team.id, machine_id=m1.id, personality_id=pers.id)
-        a2 = await db.create_assignment(team_id=team.id, machine_id=m2.id, personality_id=pers.id)
-        a3 = await db.create_assignment(team_id=team.id, machine_id=m3.id, personality_id=pers.id)
+        a1 = await db.create_assignment(team_id=team.id, machine_id=m1.id, character_id=p1.id)
+        a2 = await db.create_assignment(team_id=team.id, machine_id=m2.id, character_id=p2.id)
+        a3 = await db.create_assignment(team_id=team.id, machine_id=m3.id, character_id=p3.id)
 
         assert a1.callsign == "generalist-operator"
         assert a2.callsign == "generalist-operator-hsc"

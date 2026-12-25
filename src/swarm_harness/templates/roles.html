@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Roles &amp; Tool Instructions — Swarm Harness Hub{% endblock %}
+
+{% block content %}
+<div class="card-header" style="margin-bottom: 14px;">
+  <div>
+    <h1 style="margin: 0; font-size: 20px;">Roles, Tools &amp; Instructions</h1>
+    <div class="muted" style="font-size: 13px;">
+      Roles own tools, and each tool owns its prompt instructions. Saving updates connected Spokes live on their next turn (no redeploy required).
+    </div>
+  </div>
+  <div class="flex" style="gap: 8px;">
+    <a href="/phonebook" class="btn btn-sm">Assign Roles on Phone Book</a>
+    <a href="/api/roles" target="_blank" class="btn btn-sm">JSON</a>
+  </div>
+</div>
+
+{% for role in roles %}
+<div class="card" id="{{ role.id }}">
+  <div class="card-header">
+    <div>
+      <div class="flex" style="gap: 8px; align-items: center; flex-wrap: wrap;">
+        <h2 class="card-title" style="font-size: 16px;">{{ role.display_name }}</h2>
+        <span class="badge mono">{{ role.id }}</span>
+        {% if role.applies_to_all %}
+          <span class="badge badge-active">Always active on all Spokes</span>
+        {% else %}
+          <span class="badge badge-queued">Opt-in on Phone Book</span>
+        {% endif %}
+      </div>
+      <div class="muted" style="font-size: 12px; margin-top: 4px;">{{ role.description }}</div>
+    </div>
+    <div class="flex" style="gap: 6px; flex-wrap: wrap;">
+      {% for t in role.tools %}
+        <span class="badge mono">{{ t }}</span>
+      {% endfor %}
+    </div>
+  </div>
+
+  <form class="role-form" data-role-id="{{ role.id }}">
+    <div class="form-row">
+      <label for="desc-{{ role.id }}">Role Description</label>
+      <input id="desc-{{ role.id }}" name="description" value="{{ role.description }}" />
+    </div>
+
+    <div class="form-row">
+      <label for="inst-{{ role.id }}">Role Instructions (injected into the system prompt)</label>
+      <textarea id="inst-{{ role.id }}" name="instructions" rows="6">{{ role.instructions }}</textarea>
+    </div>
+
+    {% if role.dynamic_facts %}
+    <div class="event-item mb-2" style="border-left: 3px solid var(--accent);">
+      <div class="muted" style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px;">
+        Dynamic Hub Context (read-only, appended automatically from Config)
+      </div>
+      {% for fact in role.dynamic_facts %}
+        <div style="font-size: 12px;">• {{ fact }}</div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <div style="margin-top: 12px;">
+      <label style="margin-bottom: 8px;">Tool Instructions (owned by <code>{{ role.id }}</code>)</label>
+      <div class="grid-2">
+        {% for t in role.tools %}
+        <div class="form-row" style="margin-bottom: 8px;">
+          <label for="tool-{{ role.id }}-{{ t }}" class="mono" style="color: var(--accent);">{{ t }}</label>
+          <textarea id="tool-{{ role.id }}-{{ t }}" data-tool-name="{{ t }}" rows="3">{{ role.tool_instructions.get(t, '') }}</textarea>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="flex" style="justify-content: space-between; align-items: center; margin-top: 12px; gap: 10px;">
+      <span class="muted role-status" id="status-{{ role.id }}" style="font-size: 12px;"></span>
+      <div class="flex" style="gap: 8px;">
+        {% if role.is_builtin %}
+        <button type="button" class="btn btn-sm" onclick="resetRole('{{ role.id }}')">Reset to Default</button>
+        {% endif %}
+        <button type="submit" class="btn btn-primary btn-sm">Save Role &amp; Refresh Spokes</button>
+      </div>
+    </div>
+  </form>
+</div>
+{% endfor %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.querySelectorAll(".role-form").forEach((form) => {
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const roleId = form.dataset.roleId;
+    const status = document.getElementById(`status-${roleId}`);
+    const toolInstructions = {};
+    form.querySelectorAll("textarea[data-tool-name]").forEach((ta) => {
+      toolInstructions[ta.dataset.toolName] = ta.value;
+    });
+    status.textContent = "Saving...";
+    try {
+      const res = await SwarmUI.api(`/api/roles/${encodeURIComponent(roleId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          description: form.elements.description.value,
+          instructions: form.elements.instructions.value,
+          tool_instructions: toolInstructions,
+        }),
+      });
+      status.textContent = `Saved (${res.refreshed_spokes || 0} connected Spoke(s) refreshed).`;
+    } catch (err) {
+      status.textContent = `Error: ${err.message || err}`;
+    }
+  });
+});
+
+async function resetRole(roleId) {
+  if (!confirm(`Reset '${roleId}' instructions and tool prompts back to built-in defaults?`)) return;
+  await SwarmUI.api(`/api/roles/${encodeURIComponent(roleId)}/reset`, { method: "POST" });
+  location.reload();
+}
+</script>
+{% endblock %}

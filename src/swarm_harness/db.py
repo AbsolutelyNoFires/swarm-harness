@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -20,20 +22,93 @@ from swarm_harness.models import (
     LLMCallLog,
     Machine,
     MemoryItem,
-    Personality,
-    PersonalityCreate,
-    PersonalityUpdate,
+    Character,
+    CharacterArchive,
+    CharacterCreate,
+    CharacterFields,
+    CharacterUpdate,
+    RoleDefinition,
+    RoleUpdate,
     Skill,
     Team,
     TeamAssignment,
     TeamConfig,
     TeamCreate,
     TeamUpdate,
+    TempMachine,
 )
+from swarm_harness.naming import generate_clone_name, mm_handle
+from swarm_harness.roles import BUILTIN_ROLES, ROLE_ORDER, dynamic_facts_for_role
+
+# Bump whenever _SCHEMA_SQL changes shape. A database from another version is refused
+# with a clear message (unless _MIGRATIONS covers it) instead of failing later.
+SCHEMA_VERSION = 8
+
+# version -> statements that bring a database from version-1 up to it. New tables and
+# indexes need no entry: _SCHEMA_SQL creates whatever is missing.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    3: (),
+    4: (
+        "ALTER TABLE teams ADD COLUMN mm_channel_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE teams ADD COLUMN mm_channel_name TEXT NOT NULL DEFAULT ''",
+    ),
+    5: ("ALTER TABLE teams ADD COLUMN created_by_character_id TEXT",),
+    6: ("DROP TABLE IF EXISTS machine_reservations",),  # never used; now temp_machines
+    7: (),
+    8: (
+        "ALTER TABLE team_assignments ADD COLUMN reports_to_character_id TEXT",
+        "ALTER TABLE team_assignments ADD COLUMN report_channel_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE temp_machines ADD COLUMN reports_to_character_id TEXT",
+        "ALTER TABLE temp_machines ADD COLUMN report_channel_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE channels ADD COLUMN members_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+}
+
+# How much bash/thinking/tool history is frozen into an archived clone
+ARCHIVE_EVENT_LIMIT = 200
+
+_JSON_FIELDS = {
+    "skills": "skills_json",
+    "roles": "roles_json",
+    "tags": "tags_json",
+    "card_raw_json": "card_raw_json",
+}
+
+
+def _character_columns(fields: CharacterFields) -> dict[str, Any]:
+    """Map editable character fields onto their SQLite columns."""
+    cols: dict[str, Any] = {}
+    for name in CharacterFields.model_fields:
+        value = getattr(fields, name)
+        if name == "skills":
+            value = [s.model_dump() for s in value]
+        if name in _JSON_FIELDS:
+            cols[_JSON_FIELDS[name]] = json.dumps(value)
+        elif isinstance(value, bool):
+            cols[name] = int(value)
+        else:
+            cols[name] = value.strip() if isinstance(value, str) else value
+    return cols
 
 
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _pack(value: Any) -> bytes:
+    """Prompts repeat themselves a lot, so this makes the history several times smaller."""
+    return zlib.compress(json.dumps(value, default=str).encode())
+
+
+def _unpack(stored: bytes | str | None) -> Any:
+    if not stored:
+        return None
+    if isinstance(stored, bytes):
+        return json.loads(zlib.decompress(stored))
+    try:
+        return json.loads(stored)  # saved before version 7
+    except json.JSONDecodeError:
+        return stored
 
 
 def generate_token(prefix: str = "sh") -> str:
@@ -45,7 +120,7 @@ def _new_id(prefix: str = "") -> str:
     return f"{prefix}_{short}" if prefix else short
 
 
-_STARTER_PERSONALITIES: list[dict[str, Any]] = [
+_STARTER_CHARACTERS: list[dict[str, Any]] = [
     {
         "name": "Systems Debugger",
         "role_title": "Root-Cause & Reproduction Engineer",
@@ -66,6 +141,7 @@ _STARTER_PERSONALITIES: list[dict[str, Any]] = [
             }
         ],
         "tags": ["debugging", "systems", "qa"],
+        "roles": ["team_artifacts"],
     },
     {
         "name": "Software Engineer",
@@ -86,6 +162,7 @@ _STARTER_PERSONALITIES: list[dict[str, Any]] = [
             }
         ],
         "tags": ["engineering", "coding"],
+        "roles": ["team_artifacts"],
     },
     {
         "name": "UI Designer",
@@ -97,6 +174,7 @@ _STARTER_PERSONALITIES: list[dict[str, Any]] = [
         ),
         "skills": [],
         "tags": ["design", "frontend"],
+        "roles": ["team_artifacts"],
     },
     {
         "name": "Smart Home Controller",
@@ -117,6 +195,7 @@ _STARTER_PERSONALITIES: list[dict[str, Any]] = [
             }
         ],
         "tags": ["smart-home", "iot", "edge"],
+        "roles": ["team_artifacts"],
     },
     {
         "name": "Generalist Operator",
@@ -128,6 +207,7 @@ _STARTER_PERSONALITIES: list[dict[str, Any]] = [
         ),
         "skills": [],
         "tags": ["generalist", "ops"],
+        "roles": ["team_artifacts"],
     },
 ]
 
@@ -139,18 +219,60 @@ CREATE TABLE IF NOT EXISTS config (
     updated_at REAL NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS personalities (
+CREATE TABLE IF NOT EXISTS characters (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
     role_title TEXT NOT NULL DEFAULT '',
-    system_prompt TEXT NOT NULL,
+    system_prompt TEXT NOT NULL DEFAULT '',
     skills_json TEXT NOT NULL DEFAULT '[]',
+    roles_json TEXT NOT NULL DEFAULT '[]',
     default_temperature REAL,
     default_max_tokens INTEGER,
     tags_json TEXT NOT NULL DEFAULT '[]',
+    avatar_path TEXT,
+    card_description TEXT NOT NULL DEFAULT '',
+    card_personality TEXT NOT NULL DEFAULT '',
+    card_scenario TEXT NOT NULL DEFAULT '',
+    card_first_mes TEXT NOT NULL DEFAULT '',
+    card_mes_example TEXT NOT NULL DEFAULT '',
+    card_system_prompt TEXT NOT NULL DEFAULT '',
+    card_post_history_instructions TEXT NOT NULL DEFAULT '',
+    card_creator_notes TEXT NOT NULL DEFAULT '',
+    card_raw_json TEXT NOT NULL DEFAULT '{}',
+    mm_username TEXT NOT NULL DEFAULT '',
+    mm_user_id TEXT NOT NULL DEFAULT '',
+    mm_bot_token TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    chattiness REAL NOT NULL DEFAULT 0.5,
+    energy REAL NOT NULL DEFAULT 50.0,
+    energy_regen_per_min REAL NOT NULL DEFAULT 12.0,
+    energy_threshold REAL NOT NULL DEFAULT 60.0,
+    reply_cooldown_seconds REAL NOT NULL DEFAULT 45.0,
+    last_spoke_at REAL,
+    is_clone INTEGER NOT NULL DEFAULT 0,
+    parent_character_id TEXT REFERENCES characters(id) ON DELETE SET NULL,
+    clone_note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    archived_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_characters_parent ON characters(parent_character_id);
+
+CREATE TABLE IF NOT EXISTS character_archives (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    parent_character_id TEXT,
+    callsign TEXT NOT NULL DEFAULT '',
+    machine_id TEXT,
+    team_id TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    memories_snapshot_json TEXT NOT NULL DEFAULT '[]',
+    recent_events_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_archives_character ON character_archives(character_id);
 
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -176,6 +298,10 @@ CREATE TABLE IF NOT EXISTS machines (
     tags_json TEXT NOT NULL DEFAULT '[]',
     token_hash TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'offline',
+    lifecycle TEXT NOT NULL DEFAULT 'persistent',
+    proxmox_vmid INTEGER,
+    semaphore_task_id TEXT,
+    pending_destroy INTEGER NOT NULL DEFAULT 0,
     last_seen_at REAL,
     created_at REAL NOT NULL
 );
@@ -203,24 +329,60 @@ CREATE TABLE IF NOT EXISTS teams (
     status TEXT NOT NULL DEFAULT 'draft',
     config_json TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    mm_channel_id TEXT NOT NULL DEFAULT '',
+    mm_channel_name TEXT NOT NULL DEFAULT '',
+    created_by_character_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS team_assignments (
     id TEXT PRIMARY KEY,
     team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     machine_id TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
-    personality_id TEXT NOT NULL REFERENCES personalities(id) ON DELETE RESTRICT,
+    character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE RESTRICT,
     callsign TEXT NOT NULL,
     local_note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
     agent_state TEXT NOT NULL DEFAULT 'idle',
     last_chat_seq INTEGER NOT NULL DEFAULT 0,
+    reports_to_character_id TEXT,
+    report_channel_id TEXT NOT NULL DEFAULT '',
     assigned_at REAL NOT NULL,
     unassigned_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_assignments_team ON team_assignments(team_id, status);
 CREATE INDEX IF NOT EXISTS idx_assignments_machine ON team_assignments(machine_id, status);
+-- Machine-bound characters are strictly 1:1 with a machine; fork a clone to scale out
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_one_per_machine
+    ON team_assignments(machine_id) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignments_one_per_character
+    ON team_assignments(character_id) WHERE status = 'active';
+
+-- No foreign keys: a container must stay on record until it is destroyed, even if its
+-- character, team or machine entry is deleted first.
+CREATE TABLE IF NOT EXISTS temp_machines (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    vmid INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    status TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    character_name TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    requested_by TEXT,
+    reports_to_character_id TEXT,
+    report_channel_id TEXT NOT NULL DEFAULT '',
+    machine_id TEXT,
+    connected INTEGER NOT NULL,
+    spawn_task_id INTEGER,
+    destroy_task_id INTEGER,
+    attempts INTEGER NOT NULL,
+    retry_at REAL NOT NULL,
+    error TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,12 +411,18 @@ CREATE TABLE IF NOT EXISTS agent_events (
 CREATE INDEX IF NOT EXISTS idx_events_team ON agent_events(team_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_events_machine ON agent_events(machine_id, id DESC);
 
+-- Bots of departed characters that Mattermost hasn't confirmed as disabled yet
+CREATE TABLE IF NOT EXISTS retiring_bots (
+    mm_user_id TEXT PRIMARY KEY,
+    base_url TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS llm_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     team_id TEXT,
     assignment_id TEXT,
     machine_id TEXT,
-    personality_id TEXT,
+    character_id TEXT,
     callsign TEXT,
     turn_id TEXT,
     step_index INTEGER NOT NULL DEFAULT 0,
@@ -277,8 +445,95 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     error TEXT,
     created_at REAL NOT NULL
 );
+-- Mattermost mirror. messages.seq is the local arrival order: read positions use it
+-- rather than server timestamps, so a post that arrives late still counts as unread.
+CREATE TABLE IF NOT EXISTS channels (
+    mm_channel_id TEXT PRIMARY KEY,
+    mm_team_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    channel_type TEXT NOT NULL DEFAULT 'O',
+    header TEXT NOT NULL DEFAULT '',
+    members_json TEXT NOT NULL DEFAULT '[]',
+    catchup_cursor_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS character_channels (
+    character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    mm_channel_id TEXT NOT NULL REFERENCES channels(mm_channel_id) ON DELETE CASCADE,
+    unread_from_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id, mm_channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_character_channels_channel ON character_channels(mm_channel_id);
+
+CREATE TABLE IF NOT EXISTS strands (
+    strand_id TEXT PRIMARY KEY,
+    mm_channel_id TEXT NOT NULL REFERENCES channels(mm_channel_id) ON DELETE CASCADE,
+    root_post_id TEXT,
+    strand_type TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    last_activity_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_strands_channel ON strands(mm_channel_id);
+
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    mm_post_id TEXT NOT NULL UNIQUE,
+    strand_id TEXT NOT NULL REFERENCES strands(strand_id) ON DELETE CASCADE,
+    mm_channel_id TEXT NOT NULL,
+    root_post_id TEXT,
+    user_id TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    character_id TEXT,
+    content TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    create_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_strand ON messages(strand_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(mm_channel_id, seq);
+
+CREATE TABLE IF NOT EXISTS character_strand_state (
+    character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    strand_id TEXT NOT NULL REFERENCES strands(strand_id) ON DELETE CASCADE,
+    last_seen_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (character_id, strand_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_llm_calls_created ON llm_calls(id DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_calls_team ON llm_calls(team_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    description TEXT NOT NULL DEFAULT '',
+    uploaded_by_character_id TEXT,
+    uploaded_by_callsign TEXT NOT NULL DEFAULT '',
+    storage_relpath TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(team_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_team ON artifacts(team_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS roles (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_builtin INTEGER NOT NULL DEFAULT 1,
+    applies_to_all INTEGER NOT NULL DEFAULT 0,
+    instructions TEXT NOT NULL DEFAULT '',
+    tool_instructions_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -290,6 +545,13 @@ class Database:
         self._conn: aiosqlite.Connection | None = None
 
     async def connect(self) -> None:
+        try:
+            await self._open()
+        except BaseException:
+            await self.close()  # its worker thread would keep the process alive
+            raise
+
+    async def _open(self) -> None:
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.db_path)
@@ -297,13 +559,58 @@ class Database:
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.execute("PRAGMA busy_timeout=5000;")
+        await self._check_schema_version()
         await self._conn.executescript(_SCHEMA_SQL)
+        await self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         # Mark previously online machines offline on clean Hub boot until Spokes reconnect
         await self._conn.execute(
             "UPDATE machines SET status = 'offline' WHERE status IN ('online', 'busy')"
         )
+        await self._conn.execute(
+            "UPDATE team_assignments SET agent_state = 'offline' WHERE status = 'active'"
+        )
         await self._conn.commit()
         await self._seed_defaults()
+
+    async def _check_schema_version(self) -> None:
+        async with self.conn.execute("PRAGMA user_version") as cur:
+            version = (await cur.fetchone())[0]
+        async with self.conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'config'"
+        ) as cur:
+            is_existing = (await cur.fetchone())[0] > 0
+        steps = range(version + 1, SCHEMA_VERSION + 1)
+        if is_existing and version < SCHEMA_VERSION and all(v in _MIGRATIONS for v in steps):
+            for step in steps:
+                for statement in _MIGRATIONS[step]:
+                    await self._run_migration_statement(statement)
+            return
+        if is_existing and version != SCHEMA_VERSION:
+            raise RuntimeError(
+                f"{self.db_path} uses schema version {version}, but this Hub needs "
+                f"version {SCHEMA_VERSION} and has no migration for it. Move the file "
+                "aside to start with a fresh database."
+            )
+
+    async def _run_migration_statement(self, statement: str) -> None:
+        m = re.match(
+            r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)\b",
+            statement,
+            re.IGNORECASE,
+        )
+        if m:
+            table, col = m.group(1), m.group(2)
+            async with self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ) as cur:
+                if not await cur.fetchone():
+                    return  # _SCHEMA_SQL will create the table with this column
+            async with self.conn.execute(f"PRAGMA table_info({table})") as cur:
+                cols = {row["name"] for row in await cur.fetchall()}
+            if col in cols:
+                return
+        await self.conn.execute(statement)
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -317,30 +624,15 @@ class Database:
         return self._conn
 
     async def _seed_defaults(self) -> None:
-        # Seed starter personalities only on a fresh DB
-        async with self.conn.execute("SELECT COUNT(*) AS cnt FROM personalities") as cur:
+        # Seed starter characters only on a fresh DB
+        async with self.conn.execute("SELECT COUNT(*) AS cnt FROM characters") as cur:
             row = await cur.fetchone()
             if row and row["cnt"] == 0:
-                now = time.time()
-                for item in _STARTER_PERSONALITIES:
-                    await self.conn.execute(
-                        """
-                        INSERT INTO personalities
-                            (id, name, role_title, system_prompt, skills_json, tags_json, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _new_id("per"),
-                            item["name"],
-                            item["role_title"],
-                            item["system_prompt"],
-                            json.dumps(item["skills"]),
-                            json.dumps(item["tags"]),
-                            now,
-                            now,
-                        ),
+                for item in _STARTER_CHARACTERS:
+                    # Work personas: keep them out of idle chat unless the operator opts in
+                    await self.create_character(
+                        CharacterCreate.model_validate({**item, "enabled": False})
                     )
-                await self.conn.commit()
 
         # Seed a default pool enrollment token if none exist
         async with self.conn.execute(
@@ -349,6 +641,137 @@ class Database:
             row = await cur.fetchone()
             if row and row["cnt"] == 0:
                 await self.create_enrollment_token(label="Default Pool Token")
+
+        # Seed built-in roles (idempotent; preserves operator edits)
+        now = time.time()
+        for role_id in ROLE_ORDER:
+            spec = BUILTIN_ROLES[role_id]
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO roles
+                    (id, display_name, description, is_builtin, applies_to_all,
+                     instructions, tool_instructions_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    spec["id"],
+                    spec["display_name"],
+                    spec["description"],
+                    int(spec["is_builtin"]),
+                    int(spec["applies_to_all"]),
+                    spec["instructions"],
+                    json.dumps(spec["tool_instructions"]),
+                    now,
+                ),
+            )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Roles Registry (Roles -> Tools -> Instructions)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_role(row: aiosqlite.Row, cfg: HubConfig | None = None) -> RoleDefinition:
+        rid = row["id"]
+        builtin = BUILTIN_ROLES.get(rid) or {}
+        stored_ti = json.loads(row["tool_instructions_json"] or "{}")
+        # Fill any newly added built-in tools with their default text while keeping saved edits
+        merged_ti = {**(builtin.get("tool_instructions") or {}), **stored_ti}
+        return RoleDefinition(
+            id=rid,
+            display_name=row["display_name"],
+            description=row["description"],
+            is_builtin=bool(row["is_builtin"]),
+            applies_to_all=bool(row["applies_to_all"]),
+            tools=list(builtin.get("tools") or list(merged_ti.keys())),
+            instructions=row["instructions"],
+            tool_instructions=merged_ti,
+            dynamic_facts=dynamic_facts_for_role(rid, cfg) if cfg else [],
+            updated_at=row["updated_at"],
+        )
+
+    async def list_roles(self, cfg: HubConfig | None = None) -> list[RoleDefinition]:
+        async with self.conn.execute("SELECT * FROM roles") as cur:
+            rows = await cur.fetchall()
+        order = {rid: idx for idx, rid in enumerate(ROLE_ORDER)}
+        items = [self._row_to_role(r, cfg) for r in rows]
+        items.sort(key=lambda r: (order.get(r.id, 999), r.id))
+        return items
+
+    async def get_role(
+        self, role_id: str, cfg: HubConfig | None = None
+    ) -> RoleDefinition | None:
+        async with self.conn.execute(
+            "SELECT * FROM roles WHERE id = ?", (role_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return self._row_to_role(row, cfg) if row else None
+
+    async def update_role(
+        self, role_id: str, data: RoleUpdate, cfg: HubConfig | None = None
+    ) -> RoleDefinition | None:
+        existing = await self.get_role(role_id, cfg)
+        if not existing:
+            return None
+        display_name = (
+            existing.display_name if data.display_name is None else data.display_name.strip()
+        )
+        description = (
+            existing.description if data.description is None else data.description.strip()
+        )
+        instructions = (
+            existing.instructions if data.instructions is None else data.instructions.strip()
+        )
+        tool_instructions = dict(existing.tool_instructions)
+        if data.tool_instructions is not None:
+            for k, v in data.tool_instructions.items():
+                if k in existing.tools or not existing.is_builtin:
+                    tool_instructions[str(k)] = str(v).strip()
+        now = time.time()
+        await self.conn.execute(
+            """
+            UPDATE roles
+            SET display_name = ?, description = ?, instructions = ?,
+                tool_instructions_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                display_name,
+                description,
+                instructions,
+                json.dumps(tool_instructions),
+                now,
+                role_id,
+            ),
+        )
+        await self.conn.commit()
+        return await self.get_role(role_id, cfg)
+
+    async def reset_role(
+        self, role_id: str, cfg: HubConfig | None = None
+    ) -> RoleDefinition | None:
+        spec = BUILTIN_ROLES.get(role_id)
+        if not spec:
+            return None
+        now = time.time()
+        await self.conn.execute(
+            """
+            UPDATE roles
+            SET display_name = ?, description = ?, instructions = ?,
+                tool_instructions_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                spec["display_name"],
+                spec["description"],
+                spec["instructions"],
+                json.dumps(spec["tool_instructions"]),
+                now,
+                role_id,
+            ),
+        )
+        await self.conn.commit()
+        return await self.get_role(role_id, cfg)
 
     # ------------------------------------------------------------------
     # Config
@@ -379,126 +802,324 @@ class Database:
         await self.conn.commit()
         return cfg
 
-    # ------------------------------------------------------------------
-    # Personalities
-    # ------------------------------------------------------------------
+    async def get_server_token(self, name: str, base_url: str) -> str:
+        """A saved credential, but only for the server it was saved for.
 
-    @staticmethod
-    def _row_to_personality(row: aiosqlite.Row) -> Personality:
-        skills_raw = json.loads(row["skills_json"] or "[]")
-        skills = [Skill.model_validate(s) for s in skills_raw]
-        return Personality(
-            id=row["id"],
-            name=row["name"],
-            role_title=row["role_title"],
-            system_prompt=row["system_prompt"],
-            skills=skills,
-            default_temperature=row["default_temperature"],
-            default_max_tokens=row["default_max_tokens"],
-            tags=json.loads(row["tags_json"] or "[]"),
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
-
-    async def list_personalities(self) -> list[Personality]:
+        Repointing the Hub at another URL must not hand that server our credential.
+        """
         async with self.conn.execute(
-            "SELECT * FROM personalities ORDER BY name COLLATE NOCASE ASC"
-        ) as cur:
-            rows = await cur.fetchall()
-        return [self._row_to_personality(r) for r in rows]
-
-    async def get_personality(self, personality_id: str) -> Personality | None:
-        async with self.conn.execute(
-            "SELECT * FROM personalities WHERE id = ?", (personality_id,)
+            "SELECT value_json FROM config WHERE key = ?", (name,)
         ) as cur:
             row = await cur.fetchone()
-        return self._row_to_personality(row) if row else None
+        saved = json.loads(row["value_json"]) if row else {}
+        return saved.get("token", "") if saved.get("base_url") == base_url else ""
 
-    async def create_personality(self, data: PersonalityCreate) -> Personality:
-        now = time.time()
-        pid = _new_id("per")
+    async def set_server_token(self, name: str, token: str, base_url: str) -> None:
+        """Save a credential for one server; an empty token removes it."""
+        if token:
+            await self.conn.execute(
+                """
+                INSERT INTO config (key, value_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (name, json.dumps({"token": token, "base_url": base_url}), time.time()),
+            )
+        else:
+            await self.conn.execute("DELETE FROM config WHERE key = ?", (name,))
+        await self.conn.commit()
+
+    async def get_mm_admin_token(self, base_url: str) -> str:
+        return await self.get_server_token("mm_admin_token", base_url)
+
+    async def set_mm_admin_token(self, token: str, base_url: str) -> None:
+        await self.set_server_token("mm_admin_token", token, base_url)
+
+    # ------------------------------------------------------------------
+    # Characters
+    # ------------------------------------------------------------------
+
+    _CHARACTER_SELECT = """
+        SELECT
+            c.*,
+            ta.id AS active_assignment_id,
+            ta.machine_id AS active_machine_id,
+            ta.team_id AS active_team_id,
+            ta.callsign AS active_callsign,
+            COALESCE(NULLIF(m.label, ''), m.hostname) AS active_machine_label,
+            t.name AS active_team_name
+        FROM characters c
+        LEFT JOIN team_assignments ta
+            ON ta.character_id = c.id AND ta.status = 'active'
+        LEFT JOIN machines m ON m.id = ta.machine_id
+        LEFT JOIN teams t ON t.id = ta.team_id
+    """
+
+    @staticmethod
+    def _row_to_character(row: aiosqlite.Row) -> Character:
+        data = dict(row)
+        for field, column in _JSON_FIELDS.items():
+            data[field] = json.loads(data.pop(column))
+        return Character.model_validate(data)
+
+    async def list_characters(
+        self, *, status: str | None = "active", is_clone: bool | None = None
+    ) -> list[Character]:
+        """List characters; pass status=None to include archived clones."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("c.status = ?")
+            params.append(status)
+        if is_clone is not None:
+            clauses.append("c.is_clone = ?")
+            params.append(int(is_clone))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self.conn.execute(
+            f"{self._CHARACTER_SELECT} {where} ORDER BY c.name COLLATE NOCASE ASC",
+            params,
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_character(r) for r in rows]
+
+    async def get_character(self, character_id: str) -> Character | None:
+        async with self.conn.execute(
+            f"{self._CHARACTER_SELECT} WHERE c.id = ?", (character_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return self._row_to_character(row) if row else None
+
+    async def _insert_character(self, columns: dict[str, Any]) -> None:
+        names = ", ".join(columns)
+        marks = ", ".join("?" for _ in columns)
         await self.conn.execute(
-            """
-            INSERT INTO personalities
-                (id, name, role_title, system_prompt, skills_json,
-                 default_temperature, default_max_tokens, tags_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                pid,
-                data.name.strip(),
-                data.role_title.strip(),
-                data.system_prompt.strip(),
-                json.dumps([s.model_dump() for s in data.skills]),
-                data.default_temperature,
-                data.default_max_tokens,
-                json.dumps(data.tags),
-                now,
-                now,
-            ),
+            f"INSERT INTO characters ({names}) VALUES ({marks})", tuple(columns.values())
+        )
+
+    async def create_character(self, data: CharacterCreate) -> Character:
+        now = time.time()
+        cid = _new_id("char")
+        await self._insert_character(
+            {"id": cid, **_character_columns(data), "created_at": now, "updated_at": now}
         )
         await self.conn.commit()
-        res = await self.get_personality(pid)
+        res = await self.get_character(cid)
         assert res is not None
         return res
 
-    async def update_personality(
-        self, personality_id: str, data: PersonalityUpdate
-    ) -> Personality | None:
-        existing = await self.get_personality(personality_id)
+    async def update_character(
+        self, character_id: str, data: CharacterUpdate
+    ) -> Character | None:
+        existing = await self.get_character(character_id)
         if not existing:
             return None
-        updated = existing.model_copy(
-            update={
-                k: v
-                for k, v in data.model_dump(exclude_unset=True).items()
-                if v is not None or k in ("default_temperature", "default_max_tokens")
+        if existing.status == "archived":
+            raise ValueError("Archived clones are read-only")
+        merged = {n: getattr(existing, n) for n in CharacterFields.model_fields}
+        for name in data.model_fields_set:
+            value = getattr(data, name)
+            if value is not None or name in ("default_temperature", "default_max_tokens"):
+                merged[name] = value
+        columns = _character_columns(CharacterCreate.model_validate(merged))
+        columns["updated_at"] = time.time()
+        await self.conn.execute(
+            f"UPDATE characters SET {', '.join(f'{c} = ?' for c in columns)} WHERE id = ?",
+            (*columns.values(), character_id),
+        )
+        await self.conn.commit()
+        return await self.get_character(character_id)
+
+    async def set_character_avatar(
+        self, character_id: str, avatar_path: str | None
+    ) -> None:
+        await self.conn.execute(
+            "UPDATE characters SET avatar_path = ?, updated_at = ? WHERE id = ?",
+            (avatar_path, time.time(), character_id),
+        )
+        await self.conn.commit()
+
+    async def clone_character(
+        self,
+        parent_id: str,
+        *,
+        name: str = "",
+        theme: str = "",
+        note: str = "",
+    ) -> Character:
+        """Fork an independent character with a snapshot of the parent's memories.
+
+        Prompt, card, skills, roles and sliders are copied. Mattermost identity, bot
+        token and channel memberships never are: the clone gets its own handle and is
+        provisioned separately.
+        """
+        parent = await self.get_character(parent_id)
+        if not parent:
+            raise LookupError(f"Character {parent_id} not found")
+        if parent.status == "archived":
+            raise ValueError("Archived clones cannot be cloned")
+
+        everyone = await self.list_characters(status=None)
+        clean_name = name.strip()
+        if clean_name:
+            if any(c.status == "active" and c.name.lower() == clean_name.lower() for c in everyone):
+                raise ValueError(f"A character named '{clean_name}' already exists")
+        else:
+            clean_name = generate_clone_name({c.name for c in everyone}, theme=theme)
+        handle = mm_handle(clean_name, {c.mm_username for c in everyone})
+
+        copied = {n: getattr(parent, n) for n in CharacterFields.model_fields}
+        copied.update(
+            name=clean_name,
+            display_name=clean_name,
+            mm_username=handle,
+            mm_user_id="",
+            mm_bot_token="",
+            energy=CharacterFields.model_fields["energy"].default,
+        )
+        now = time.time()
+        cid = _new_id("char")
+        await self._insert_character(
+            {
+                "id": cid,
+                **_character_columns(CharacterCreate.model_validate(copied)),
+                "is_clone": 1,
+                "parent_character_id": parent.id,
+                "clone_note": note.strip(),
+                "created_at": now,
+                "updated_at": now,
             }
         )
+        await self.conn.execute(
+            """
+            INSERT INTO memories
+                (id, scope, owner_id, key, value, updated_by_machine_id, created_at, updated_at)
+            SELECT 'mem_' || lower(hex(randomblob(6))), scope, ?, key, value,
+                   updated_by_machine_id, created_at, updated_at
+            FROM memories WHERE scope = 'character' AND owner_id = ?
+            """,
+            (cid, parent.id),
+        )
+        await self.conn.commit()
+        res = await self.get_character(cid)
+        assert res is not None
+        return res
+
+    async def archive_character(
+        self, character_id: str, *, reason: str = ""
+    ) -> CharacterArchive:
+        """Freeze a clone's memories and recent activity, making it read-only."""
+        char = await self.get_character(character_id)
+        if not char:
+            raise LookupError(f"Character {character_id} not found")
+        if not char.is_clone:
+            raise ValueError("Only clones can be archived; unassign the character instead")
+        if char.status == "archived":
+            raise ValueError("Clone is already archived")
+        if char.active_assignment_id:
+            raise ValueError("Unassign the clone from its machine before archiving it")
+
+        async with self.conn.execute(
+            """
+            SELECT * FROM team_assignments WHERE character_id = ?
+            ORDER BY assigned_at DESC LIMIT 1
+            """,
+            (character_id,),
+        ) as cur:
+            last = await cur.fetchone()
+        async with self.conn.execute(
+            """
+            SELECT * FROM agent_events
+            WHERE assignment_id IN (SELECT id FROM team_assignments WHERE character_id = ?)
+            ORDER BY id DESC LIMIT ?
+            """,
+            (character_id, ARCHIVE_EVENT_LIMIT),
+        ) as cur:
+            events = [self._row_to_event(r) for r in reversed(await cur.fetchall())]
+        memories = await self.list_memories("character", character_id)
+
         now = time.time()
         await self.conn.execute(
             """
-            UPDATE personalities
-            SET name = ?, role_title = ?, system_prompt = ?, skills_json = ?,
-                default_temperature = ?, default_max_tokens = ?, tags_json = ?, updated_at = ?
-            WHERE id = ?
+            INSERT INTO character_archives
+                (id, character_id, parent_character_id, callsign, machine_id, team_id,
+                 reason, memories_snapshot_json, recent_events_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                updated.name.strip(),
-                updated.role_title.strip(),
-                updated.system_prompt.strip(),
-                json.dumps([s.model_dump() for s in updated.skills]),
-                updated.default_temperature,
-                updated.default_max_tokens,
-                json.dumps(updated.tags),
+                _new_id("arc"),
+                character_id,
+                char.parent_character_id,
+                last["callsign"] if last else "",
+                last["machine_id"] if last else None,
+                last["team_id"] if last else None,
+                reason.strip(),
+                json.dumps([m.model_dump() for m in memories]),
+                json.dumps([e.model_dump() for e in events]),
                 now,
-                personality_id,
             ),
         )
+        # The clone can never act again, so don't keep a usable credential around
+        await self.conn.execute(
+            """
+            UPDATE characters
+            SET status = 'archived', archived_at = ?, updated_at = ?, enabled = 0, mm_bot_token = ''
+            WHERE id = ?
+            """,
+            (now, now, character_id),
+        )
         await self.conn.commit()
-        return await self.get_personality(personality_id)
+        archive = await self.get_character_archive(character_id)
+        assert archive is not None
+        return archive
 
-    async def delete_personality(self, personality_id: str) -> bool:
+    async def get_character_archive(self, character_id: str) -> CharacterArchive | None:
         async with self.conn.execute(
-            "SELECT COUNT(*) AS cnt FROM team_assignments WHERE personality_id = ? AND status = 'active'",
-            (personality_id,),
+            "SELECT * FROM character_archives WHERE character_id = ?", (character_id,)
         ) as cur:
             row = await cur.fetchone()
-            if row and row["cnt"] > 0:
-                raise ValueError(
-                    "Cannot delete personality while actively assigned to a team"
-                )
+        return self._row_to_archive(row) if row else None
+
+    async def list_team_archives(self, team_id: str) -> list[CharacterArchive]:
+        async with self.conn.execute(
+            "SELECT * FROM character_archives WHERE team_id = ? ORDER BY created_at DESC",
+            (team_id,),
+        ) as cur:
+            return [self._row_to_archive(r) for r in await cur.fetchall()]
+
+    @staticmethod
+    def _row_to_archive(row: aiosqlite.Row) -> CharacterArchive:
+        data = dict(row)
+        data["memories"] = json.loads(data.pop("memories_snapshot_json"))
+        data["recent_events"] = json.loads(data.pop("recent_events_json"))
+        return CharacterArchive.model_validate(data)
+
+    async def _ensure_memory_writable(self, scope: str, owner_id: str) -> None:
+        if scope != "character":
+            return
+        async with self.conn.execute(
+            "SELECT status FROM characters WHERE id = ?", (owner_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row and row["status"] == "archived":
+            raise ValueError("This clone is archived; its memories are read-only")
+
+    async def delete_character(self, character_id: str) -> bool:
+        char = await self.get_character(character_id)
+        if not char:
+            return False
+        if char.active_assignment_id:
+            raise ValueError("Cannot delete character while actively assigned to a team")
         # Clean up historical unassigned links so RESTRICT FK doesn't block deletion
         await self.conn.execute(
-            "DELETE FROM team_assignments WHERE personality_id = ? AND status != 'active'",
-            (personality_id,),
+            "DELETE FROM team_assignments WHERE character_id = ? AND status != 'active'",
+            (character_id,),
         )
         await self.conn.execute(
-            "DELETE FROM memories WHERE scope = 'personality' AND owner_id = ?",
-            (personality_id,),
+            "DELETE FROM memories WHERE scope = 'character' AND owner_id = ?",
+            (character_id,),
         )
         cur = await self.conn.execute(
-            "DELETE FROM personalities WHERE id = ?", (personality_id,)
+            "DELETE FROM characters WHERE id = ?", (character_id,)
         )
         await self.conn.commit()
         return cur.rowcount > 0
@@ -539,6 +1160,7 @@ class Database:
         *,
         updated_by_machine_id: str | None = None,
     ) -> MemoryItem:
+        await self._ensure_memory_writable(scope, owner_id)
         now = time.time()
         clean_key = key.strip()
         mid = _new_id("mem")
@@ -564,6 +1186,7 @@ class Database:
         return self._row_to_memory(row)
 
     async def delete_memory(self, scope: str, owner_id: str, key: str) -> bool:
+        await self._ensure_memory_writable(scope, owner_id)
         cur = await self.conn.execute(
             "DELETE FROM memories WHERE scope = ? AND owner_id = ? AND key = ?",
             (scope, owner_id, key.strip()),
@@ -572,6 +1195,13 @@ class Database:
         return cur.rowcount > 0
 
     async def delete_memory_by_id(self, memory_id: str) -> bool:
+        async with self.conn.execute(
+            "SELECT scope, owner_id FROM memories WHERE id = ?", (memory_id,)
+        ) as lookup:
+            row = await lookup.fetchone()
+        if not row:
+            return False
+        await self._ensure_memory_writable(row["scope"], row["owner_id"])
         cur = await self.conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         await self.conn.commit()
         return cur.rowcount > 0
@@ -684,6 +1314,10 @@ class Database:
             ip_address=row["ip_address"],
             tags=json.loads(row["tags_json"] or "[]"),
             status=row["status"],
+            lifecycle=row["lifecycle"],
+            proxmox_vmid=row["proxmox_vmid"],
+            semaphore_task_id=row["semaphore_task_id"],
+            pending_destroy=bool(row["pending_destroy"]),
             current_team_id=row["current_team_id"],
             current_team_name=row["current_team_name"],
             current_assignment_id=row["current_assignment_id"],
@@ -852,6 +1486,65 @@ class Database:
         await self.conn.commit()
         return await self.get_machine(machine_id)
 
+    async def set_machine_managed(self, machine_id: str, vmid: int) -> None:
+        await self.conn.execute(
+            "UPDATE machines SET lifecycle = 'managed_ephemeral', proxmox_vmid = ? WHERE id = ?",
+            (vmid, machine_id),
+        )
+        await self.conn.commit()
+
+    async def set_machine_pending_destroy(self, machine_id: str) -> None:
+        await self.conn.execute(
+            "UPDATE machines SET pending_destroy = 1 WHERE id = ?", (machine_id,)
+        )
+        await self.conn.commit()
+
+    # Temporary machines, see temp_machines.py
+
+    async def create_temp_machine(self, tm: TempMachine, raw_token: str) -> TempMachine:
+        row = {**tm.model_dump(), "token_hash": hash_token(raw_token)}
+        await self.conn.execute(
+            f"INSERT INTO temp_machines ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+            tuple(row.values()),
+        )
+        await self.conn.commit()
+        return tm
+
+    async def _temp_machines(self, where: str, *params: Any) -> list[TempMachine]:
+        async with self.conn.execute(
+            f"SELECT * FROM temp_machines WHERE {where} ORDER BY created_at", params
+        ) as cur:
+            return [TempMachine.model_validate(dict(r)) for r in await cur.fetchall()]
+
+    async def list_temp_machines(self) -> list[TempMachine]:
+        """Every one that may still exist."""
+        return await self._temp_machines("status != 'destroyed'")
+
+    async def get_temp_machine(self, temp_id: str) -> TempMachine | None:
+        return next(iter(await self._temp_machines("id = ?", temp_id)), None)
+
+    async def find_temp_machine(self, raw_token: str) -> TempMachine | None:
+        found = await self._temp_machines("token_hash = ?", hash_token(raw_token.strip()))
+        return next(iter(found), None)
+
+    async def update_temp_machine(self, temp_id: str, **changes: Any) -> TempMachine:
+        assert set(changes) <= set(TempMachine.model_fields)
+        await self.conn.execute(
+            f"UPDATE temp_machines SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
+            (*changes.values(), temp_id),
+        )
+        await self.conn.commit()
+        updated = await self.get_temp_machine(temp_id)
+        assert updated is not None
+        return updated
+
+    async def mark_temp_machine_connected(self, machine_id: str) -> None:
+        await self.conn.execute(
+            "UPDATE temp_machines SET connected = 1 WHERE machine_id = ? AND connected = 0",
+            (machine_id,),
+        )
+        await self.conn.commit()
+
     async def delete_machine(self, machine_id: str) -> bool:
         cur = await self.conn.execute("DELETE FROM machines WHERE id = ?", (machine_id,))
         await self.conn.commit()
@@ -873,6 +1566,9 @@ class Database:
             config=cfg,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            mm_channel_id=row["mm_channel_id"],
+            mm_channel_name=row["mm_channel_name"],
+            created_by_character_id=row["created_by_character_id"],
             member_count=row["member_count"] if "member_count" in row.keys() else 0,
             online_member_count=(
                 row["online_member_count"]
@@ -905,13 +1601,15 @@ class Database:
             row = await cur.fetchone()
         return self._row_to_team(row) if row else None
 
-    async def create_team(self, data: TeamCreate) -> Team:
+    async def create_team(self, data: TeamCreate, *, created_by: str | None = None) -> Team:
         now = time.time()
         tid = _new_id("team")
         await self.conn.execute(
             """
-            INSERT INTO teams (id, name, goal, mode, status, config_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'draft', ?, ?, ?)
+            INSERT INTO teams
+                (id, name, goal, mode, status, config_json, created_at, updated_at,
+                 created_by_character_id)
+            VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?)
             """,
             (
                 tid,
@@ -921,6 +1619,7 @@ class Database:
                 data.config.model_dump_json(),
                 now,
                 now,
+                created_by,
             ),
         )
         await self.conn.commit()
@@ -956,6 +1655,22 @@ class Database:
         await self.conn.commit()
         return await self.get_team(team_id)
 
+    async def set_team_channel(
+        self, team_id: str, mm_channel_id: str, mm_channel_name: str
+    ) -> Team | None:
+        await self.conn.execute(
+            "UPDATE teams SET mm_channel_id = ?, mm_channel_name = ?, updated_at = ? WHERE id = ?",
+            (mm_channel_id, mm_channel_name, time.time(), team_id),
+        )
+        await self.conn.commit()
+        return await self.get_team(team_id)
+
+    async def set_team_coordinator(self, team_id: str, character_id: str) -> None:
+        await self.conn.execute(
+            "UPDATE teams SET created_by_character_id = ? WHERE id = ?", (character_id, team_id)
+        )
+        await self.conn.commit()
+
     async def delete_team(self, team_id: str) -> bool:
         cur = await self.conn.execute("DELETE FROM teams WHERE id = ?", (team_id,))
         await self.conn.commit()
@@ -969,11 +1684,13 @@ class Database:
             m.description AS machine_description,
             m.status AS machine_status,
             m.tags_json AS machine_tags_json,
-            p.name AS personality_name,
-            p.role_title AS personality_role
+            p.name AS character_name,
+            p.role_title AS character_role,
+            p.is_clone AS is_clone,
+            p.mm_username AS mm_username
         FROM team_assignments ta
         JOIN machines m ON m.id = ta.machine_id
-        JOIN personalities p ON p.id = ta.personality_id
+        JOIN characters p ON p.id = ta.character_id
     """
 
     @staticmethod
@@ -982,12 +1699,14 @@ class Database:
             id=row["id"],
             team_id=row["team_id"],
             machine_id=row["machine_id"],
-            personality_id=row["personality_id"],
+            character_id=row["character_id"],
             callsign=row["callsign"],
             local_note=row["local_note"],
             status=row["status"],
             agent_state=row["agent_state"],
             last_chat_seq=row["last_chat_seq"],
+            reports_to_character_id=row["reports_to_character_id"],
+            report_channel_id=row["report_channel_id"] or "",
             assigned_at=row["assigned_at"],
             unassigned_at=row["unassigned_at"],
             machine_hostname=row["machine_hostname"],
@@ -995,8 +1714,10 @@ class Database:
             machine_description=row["machine_description"],
             machine_status=row["machine_status"],
             machine_tags=json.loads(row["machine_tags_json"] or "[]"),
-            personality_name=row["personality_name"],
-            personality_role=row["personality_role"],
+            character_name=row["character_name"],
+            character_role=row["character_role"],
+            is_clone=bool(row["is_clone"]),
+            mm_username=row["mm_username"] or "",
         )
 
     async def list_team_assignments(
@@ -1011,6 +1732,35 @@ class Database:
         ) as cur:
             rows = await cur.fetchall()
         return [self._row_to_assignment(r) for r in rows]
+
+    async def list_active_assignments(self) -> list[TeamAssignment]:
+        async with self.conn.execute(
+            f"{self._ASSIGNMENT_SELECT} WHERE ta.status = 'active' ORDER BY ta.assigned_at ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_assignment(r) for r in rows]
+
+    async def reassign_direct_reports(
+        self, from_character_id: str, to_character_id: str | None
+    ) -> None:
+        """Transfer active direct reports and pending spawns when a sub-manager departs."""
+        await self.conn.execute(
+            """
+            UPDATE team_assignments
+            SET reports_to_character_id = ?
+            WHERE reports_to_character_id = ? AND status = 'active'
+            """,
+            (to_character_id, from_character_id),
+        )
+        await self.conn.execute(
+            """
+            UPDATE temp_machines
+            SET reports_to_character_id = ?
+            WHERE reports_to_character_id = ? AND status IN ('pending', 'claimed')
+            """,
+            (to_character_id, from_character_id),
+        )
+        await self.conn.commit()
 
     async def get_assignment(self, assignment_id: str) -> TeamAssignment | None:
         async with self.conn.execute(
@@ -1029,14 +1779,26 @@ class Database:
             row = await cur.fetchone()
         return self._row_to_assignment(row) if row else None
 
+    async def get_active_assignment_for_character(
+        self, character_id: str
+    ) -> TeamAssignment | None:
+        async with self.conn.execute(
+            f"{self._ASSIGNMENT_SELECT} WHERE ta.character_id = ? AND ta.status = 'active'",
+            (character_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return self._row_to_assignment(row) if row else None
+
     async def create_assignment(
         self,
         *,
         team_id: str,
         machine_id: str,
-        personality_id: str,
+        character_id: str,
         callsign: str = "",
         local_note: str = "",
+        reports_to_character_id: str | None = None,
+        report_channel_id: str = "",
     ) -> TeamAssignment:
         # Ensure machine isn't already actively assigned elsewhere
         existing = await self.get_active_assignment_for_machine(machine_id)
@@ -1044,9 +1806,16 @@ class Database:
             raise ValueError(
                 f"Machine {machine_id} is already assigned to team {existing.team_id}"
             )
-        pers = await self.get_personality(personality_id)
+        pers = await self.get_character(character_id)
         if not pers:
-            raise ValueError(f"Personality {personality_id} not found")
+            raise ValueError(f"Character {character_id} not found")
+        if pers.status == "archived":
+            raise ValueError(f"{pers.name} is archived and cannot be assigned")
+        if pers.active_assignment_id:
+            raise ValueError(
+                f"{pers.name} is already bound to {pers.active_machine_label}; "
+                "clone the card to run it on another machine"
+            )
         mach = await self.get_machine(machine_id)
         if not mach:
             raise ValueError(f"Machine {machine_id} not found")
@@ -1095,11 +1864,22 @@ class Database:
         await self.conn.execute(
             """
             INSERT INTO team_assignments
-                (id, team_id, machine_id, personality_id, callsign, local_note,
-                 status, agent_state, last_chat_seq, assigned_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'active', 'idle', 0, ?)
+                (id, team_id, machine_id, character_id, callsign, local_note,
+                 status, agent_state, last_chat_seq, reports_to_character_id,
+                 report_channel_id, assigned_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'active', 'idle', 0, ?, ?, ?)
             """,
-            (aid, team_id, machine_id, personality_id, base_cs, local_note.strip(), now),
+            (
+                aid,
+                team_id,
+                machine_id,
+                character_id,
+                base_cs,
+                local_note.strip(),
+                reports_to_character_id,
+                report_channel_id.strip(),
+                now,
+            ),
         )
         await self.conn.commit()
         res = await self.get_assignment(aid)
@@ -1137,23 +1917,87 @@ class Database:
         await self.conn.commit()
         return active
 
-    async def update_assignment_state(
-        self,
-        assignment_id: str,
-        agent_state: str,
-        *,
-        last_chat_seq: int | None = None,
+    async def update_assignment_state(self, assignment_id: str, agent_state: str) -> None:
+        await self.conn.execute(
+            "UPDATE team_assignments SET agent_state = ? WHERE id = ?",
+            (agent_state, assignment_id),
+        )
+        await self.conn.commit()
+
+    # Housekeeping, see housekeeping.py
+
+    async def add_retiring_bot(self, mm_user_id: str, base_url: str) -> None:
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO retiring_bots VALUES (?, ?)", (mm_user_id, base_url)
+        )
+        await self.conn.commit()
+
+    async def remove_retiring_bot(self, mm_user_id: str) -> None:
+        await self.conn.execute("DELETE FROM retiring_bots WHERE mm_user_id = ?", (mm_user_id,))
+        await self.conn.commit()
+
+    async def list_retiring_bots(self, base_url: str) -> list[str]:
+        async with self.conn.execute(
+            "SELECT mm_user_id FROM retiring_bots WHERE base_url = ?", (base_url,)
+        ) as cur:
+            return [r["mm_user_id"] for r in await cur.fetchall()]
+
+    async def used_mb(self) -> float:
+        """Space taken by data. The file keeps freed space and fills it again."""
+        sizes = []
+        for pragma in ("page_count", "freelist_count", "page_size"):
+            async with self.conn.execute(f"PRAGMA {pragma}") as cur:
+                sizes.append((await cur.fetchone())[0])
+        return (sizes[0] - sizes[1]) * sizes[2] / 1e6
+
+    async def prune_history(self) -> int:
+        """Drop the oldest tenth of the LLM calls, and activity from the same time."""
+        async with self.conn.execute(
+            """
+            SELECT id, created_at FROM llm_calls ORDER BY id
+            LIMIT 1 OFFSET (SELECT COUNT(*) / 10 + 1 FROM llm_calls)
+            """
+        ) as cur:
+            keep_from = await cur.fetchone()
+        if keep_from is None:
+            return 0
+        cur = await self.conn.execute("DELETE FROM llm_calls WHERE id < ?", (keep_from["id"],))
+        await self.conn.execute(
+            "DELETE FROM agent_events WHERE created_at < ?", (keep_from["created_at"],)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def set_character_energy(
+        self, character_id: str, energy: float, *, spoke_at: float | None = None
     ) -> None:
-        if last_chat_seq is not None:
-            await self.conn.execute(
-                "UPDATE team_assignments SET agent_state = ?, last_chat_seq = ? WHERE id = ?",
-                (agent_state, last_chat_seq, assignment_id),
-            )
-        else:
-            await self.conn.execute(
-                "UPDATE team_assignments SET agent_state = ? WHERE id = ?",
-                (agent_state, assignment_id),
-            )
+        """Lounge bookkeeping; not an edit, so updated_at stays put."""
+        await self.conn.execute(
+            "UPDATE characters SET energy = ?, last_spoke_at = COALESCE(?, last_spoke_at) WHERE id = ?",
+            (energy, spoke_at, character_id),
+        )
+        await self.conn.commit()
+
+    async def has_worked(self, assignment_id: str) -> bool:
+        """Whether this assignment ever got as far as an LLM call."""
+        async with self.conn.execute(
+            """
+            SELECT 1 FROM llm_calls WHERE assignment_id = ?1
+            UNION ALL  -- its calls may have been pruned
+            SELECT 1 FROM team_assignments WHERE id = ?1 AND assigned_at <
+                (SELECT created_at FROM llm_calls WHERE id > 1 ORDER BY id LIMIT 1)
+                AND NOT EXISTS (SELECT 1 FROM llm_calls WHERE id = 1)
+            LIMIT 1
+            """,
+            (assignment_id,),
+        ) as cur:
+            return await cur.fetchone() is not None
+
+    async def mark_chat_seen(self, assignment_id: str, team_seq: int) -> None:
+        await self.conn.execute(
+            "UPDATE team_assignments SET last_chat_seq = MAX(last_chat_seq, ?) WHERE id = ?",
+            (team_seq, assignment_id),
+        )
         await self.conn.commit()
 
     # ------------------------------------------------------------------
@@ -1227,18 +2071,20 @@ class Database:
         *,
         after_team_seq: int = 0,
         limit: int = 200,
+        newest: bool = False,
     ) -> list[ChatMessage]:
+        """Oldest first. `newest` picks which end `limit` keeps."""
         async with self.conn.execute(
-            """
+            f"""
             SELECT * FROM chat_messages
             WHERE team_id = ? AND team_seq > ?
-            ORDER BY team_seq ASC
+            ORDER BY team_seq {"DESC" if newest else "ASC"}
             LIMIT ?
             """,
             (team_id, after_team_seq, limit),
         ) as cur:
-            rows = await cur.fetchall()
-        return [self._row_to_chat(r) for r in rows]
+            chats = [self._row_to_chat(r) for r in await cur.fetchall()]
+        return chats[::-1] if newest else chats
 
     # ------------------------------------------------------------------
     # Agent Events (bash calls, tool results, lifecycle)
@@ -1323,27 +2169,20 @@ class Database:
 
     @staticmethod
     def _row_to_llm_call(row: aiosqlite.Row) -> LLMCallLog:
-        raw_resp = row["response_raw_json"]
-        parsed_resp: dict[str, Any] | str | None = None
-        if raw_resp:
-            try:
-                parsed_resp = json.loads(raw_resp)
-            except json.JSONDecodeError:
-                parsed_resp = raw_resp
         return LLMCallLog(
             id=row["id"],
             team_id=row["team_id"],
             assignment_id=row["assignment_id"],
             machine_id=row["machine_id"],
-            personality_id=row["personality_id"],
+            character_id=row["character_id"],
             callsign=row["callsign"],
             turn_id=row["turn_id"],
             step_index=row["step_index"],
             model=row["model"],
             format_mode=row["format_mode"],
-            request_messages=json.loads(row["request_messages_json"] or "[]"),
-            upstream_payload=json.loads(row["upstream_payload_json"] or "{}"),
-            response_raw=parsed_resp,
+            request_messages=_unpack(row["request_messages_json"]) or [],
+            upstream_payload=_unpack(row["upstream_payload_json"]) or {},
+            response_raw=_unpack(row["response_raw_json"]),
             thinking_text=row["thinking_text"],
             assistant_text=row["assistant_text"],
             tool_calls=json.loads(row["tool_calls_json"] or "[]"),
@@ -1365,7 +2204,7 @@ class Database:
         team_id: str | None = None,
         assignment_id: str | None = None,
         machine_id: str | None = None,
-        personality_id: str | None = None,
+        character_id: str | None = None,
         callsign: str | None = None,
         turn_id: str | None = None,
         step_index: int = 0,
@@ -1388,15 +2227,10 @@ class Database:
         error: str | None = None,
     ) -> LLMCallLog:
         now = time.time()
-        resp_str = (
-            json.dumps(response_raw, default=str)
-            if isinstance(response_raw, (dict, list))
-            else response_raw
-        )
         cur = await self.conn.execute(
             """
             INSERT INTO llm_calls (
-                team_id, assignment_id, machine_id, personality_id, callsign,
+                team_id, assignment_id, machine_id, character_id, callsign,
                 turn_id, step_index, model, format_mode,
                 request_messages_json, upstream_payload_json, response_raw_json,
                 thinking_text, assistant_text, tool_calls_json,
@@ -1410,15 +2244,15 @@ class Database:
                 team_id,
                 assignment_id,
                 machine_id,
-                personality_id,
+                character_id,
                 callsign,
                 turn_id,
                 step_index,
                 model,
                 format_mode,
-                json.dumps(request_messages or [], default=str),
-                json.dumps(upstream_payload or {}, default=str),
-                resp_str,
+                _pack(request_messages or []),
+                _pack(upstream_payload or {}),
+                None if response_raw is None else _pack(response_raw),
                 thinking_text,
                 assistant_text,
                 json.dumps(tool_calls or [], default=str),
@@ -1492,12 +2326,20 @@ class Database:
         ]
         for m in members:
             lines.append(
-                f"- **@{m.callsign}** — {m.personality_name} ({m.personality_role}) on `{m.machine_label or m.machine_hostname}` [{m.status}]"
+                f"- **@{m.callsign}** — {m.character_name} ({m.character_role}) on `{m.machine_label or m.machine_hostname}` [{m.status}]"
             )
         lines.append("")
         lines.append("## Team Chat Channel (`<swarm>`)")
         for msg in chats:
             lines.append(f"- `[#{msg.team_seq}]` **{msg.sender_name}** ({msg.sender_type}): {msg.content}")
+        if team.mm_channel_id:
+            lines += ["", f"## Mattermost Channel (`#{team.mm_channel_name}`)"]
+            async with self.conn.execute(
+                "SELECT username, content FROM messages WHERE mm_channel_id = ?"
+                " ORDER BY create_at_ms LIMIT 2000",
+                (team.mm_channel_id,),
+            ) as cur:
+                lines += [f"- **@{r['username']}**: {r['content']}" for r in await cur.fetchall()]
         lines.append("")
         lines.append("## Agent Tool & Shell Activity")
         for ev in events:

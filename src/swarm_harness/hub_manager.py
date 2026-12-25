@@ -6,16 +6,30 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from swarm_harness.config import HubConfig
 from swarm_harness.db import Database
 from swarm_harness.events import EventBus
-from swarm_harness.llm_proxy import GPUTurnScheduler
-from swarm_harness.models import ChatMessage, Machine, TeamAssignment
+from swarm_harness.inbox import HUB_CHAT, Inbox
+from swarm_harness.llm_format import resolve_format_mode
+from swarm_harness.llm_proxy import GPUTurnScheduler, TurnCancelled
+from swarm_harness.mattermost import MattermostError
+from swarm_harness.models import ChatMessage, Machine, Team, TeamAssignment
+from swarm_harness.role_tools import role_instructions, tools_for
+from swarm_harness.team_chat import ChatTargetError, TeamChat
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9_-]{0,40})")
+
+
+# How long one "is it my turn yet?" request is held open
+TURN_POLL_SECONDS = 20.0
+
+# How long to wait for a leaving Spoke's last activity; its record is frozen after that
+FAREWELL_SECONDS = 3.0
 
 
 def parse_mentions(text: str) -> list[str]:
@@ -39,12 +53,19 @@ class HubManager:
         db: Database,
         scheduler: GPUTurnScheduler,
         event_bus: EventBus,
+        inbox: Inbox,
+        chat: TeamChat,
+        model_hint: Callable[[HubConfig], str] | None = None,
     ) -> None:
         self.db = db
         self.scheduler = scheduler
         self.event_bus = event_bus
+        self.inbox = inbox
+        self.chat = chat
+        self._model_hint = model_hint
         self._connections: dict[str, WebSocket] = {}
         self._send_locks: dict[str, asyncio.Lock] = {}
+        self._farewells: dict[str, asyncio.Event] = {}
 
     def is_connected(self, machine_id: str) -> bool:
         return machine_id in self._connections
@@ -81,6 +102,32 @@ class HubManager:
     # Assignment Bundle Builder
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _topology(members: list[TeamAssignment], team: Team, self_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "assignment_id": m.id,
+                "callsign": m.callsign,
+                "handle": HubManager._handle(m, team),
+                "character_name": m.character_name,
+                "character_role": m.character_role,
+                "machine_id": m.machine_id,
+                "machine_hostname": m.machine_hostname,
+                "machine_label": m.machine_label,
+                "machine_description": m.machine_description,
+                "machine_status": m.machine_status,
+                "local_note": m.local_note,
+                "is_self": m.id == self_id,
+            }
+            for m in members
+        ]
+
+    @staticmethod
+    def _handle(asg: TeamAssignment, team: Team) -> str:
+        """The @name that reaches a member where the team talks."""
+        on_mattermost = team.mm_channel_id or team.config.solo
+        return (asg.mm_username if on_mattermost else "") or asg.callsign
+
     async def build_assignment_bundle(
         self, assignment_id: str
     ) -> dict[str, Any] | None:
@@ -88,37 +135,58 @@ class HubManager:
         if not asg:
             return None
         team = await self.db.get_team(asg.team_id)
-        pers = await self.db.get_personality(asg.personality_id)
+        char = await self.db.get_character(asg.character_id)
         mach = await self.db.get_machine(asg.machine_id)
-        if not team or not pers or not mach:
+        if not team or not char or not mach:
             return None
 
         members = await self.db.list_team_assignments(team.id, active_only=True)
-        agent_mems = await self.db.list_memories("personality", pers.id)
+        agent_mems = await self.db.list_memories("character", char.id)
         team_mems = await self.db.list_memories("team", team.id)
         all_machines = await self.db.list_machines()
         mach_labels = {
             m.id: (m.label or m.hostname or m.id) for m in all_machines
         }
-        chats = await self.db.list_chat_messages(team.id, limit=100)
         cfg = await self.db.get_config()
 
-        topology = [
-            {
-                "assignment_id": m.id,
-                "callsign": m.callsign,
-                "personality_name": m.personality_name,
-                "personality_role": m.personality_role,
-                "machine_id": m.machine_id,
-                "machine_hostname": m.machine_hostname,
-                "machine_label": m.machine_label,
-                "machine_description": m.machine_description,
-                "machine_status": m.machine_status,
-                "local_note": m.local_note,
-                "is_self": m.id == asg.id,
-            }
-            for m in members
+        topology = self._topology(members, team, asg.id)
+        mm_channels = [
+            c
+            for c in await self.inbox.store.list_channels(char.id)
+            if c.channel_type not in ("D", "G")
         ]
+        channels = [c.label for c in mm_channels]
+        channel_members = {c.label: c.members for c in mm_channels if c.members}
+
+        boss_id = asg.reports_to_character_id or (
+            team.created_by_character_id if team.created_by_character_id != char.id else None
+        )
+        lead = await self.db.get_character(boss_id) if boss_id else None
+        coordinator_in_channel = False
+        if lead and team.mm_channel_id:
+            team_chan_members = await self.inbox.store.members([team.mm_channel_id])
+            team_chan_obj = await self.inbox.store.get_channel(team.mm_channel_id)
+            coordinator_in_channel = (
+                lead.id in team_chan_members
+                or (
+                    bool(lead.mm_username)
+                    and bool(team_chan_obj)
+                    and lead.mm_username in team_chan_obj.members
+                )
+            )
+        elif lead and not team.mm_channel_id:
+            coordinator_in_channel = any(m.character_id == lead.id for m in members)
+
+        report_channel_label = ""
+        if asg.report_channel_id:
+            rc = await self.inbox.store.get_channel(asg.report_channel_id)
+            if rc:
+                report_channel_label = rc.label
+            else:
+                for t_all in await self.db.list_teams():
+                    if t_all.mm_channel_id == asg.report_channel_id and t_all.mm_channel_name:
+                        report_channel_label = f"#{t_all.mm_channel_name}"
+                        break
 
         def _fmt_mem(m: Any) -> dict[str, Any]:
             item: dict[str, Any] = {"key": m.key, "value": m.value}
@@ -129,28 +197,53 @@ class HubManager:
                 )
             return item
 
+        roles_map = {r.id: r for r in await self.db.list_roles(cfg)}
+        base_role = roles_map.get("base_agent")
+
         return {
             "assignment": asg.model_dump(),
             "team": team.model_dump(),
-            "personality": pers.model_dump(),
+            # Only what the Spoke prompt needs: no sliders, raw card, or Mattermost identity
+            "character": {
+                "id": char.id,
+                "name": char.name,
+                "role_title": char.role_title,
+                "system_prompt": char.persona_prompt,
+                "skills": [s.model_dump() for s in char.skills],
+            },
             "machine": mach.model_dump(),
             "topology": topology,
             "memories": {
                 "agent": [_fmt_mem(m) for m in agent_mems],
                 "team": [_fmt_mem(m) for m in team_mems],
             },
-            "chat_history": [c.model_dump() for c in chats],
+            "chat": {
+                "handle": self._handle(asg, team),
+                "team_channel": f"#{team.mm_channel_name}" if team.mm_channel_id else "",
+                "has_team_chat": not team.config.solo,
+                "on_mattermost": char.has_mm_token,
+                "channels": channels,
+                "channel_members": channel_members,
+                "coordinator": lead.mm_username if lead and lead.active_machine_id else "",
+                "coordinator_in_channel": coordinator_in_channel,
+                "report_channel": report_channel_label,
+            },
+            "base_tool_instructions": dict(base_role.tool_instructions) if base_role else {},
+            "extra_tools": tools_for(char, cfg, roles_map=roles_map),
+            "role_instructions": role_instructions(char, cfg, roles_map=roles_map),
+            "history": await self.inbox.history(asg, team),
             "runtime_config": {
                 "llm_model": cfg.llm_model,
                 "llm_tool_mode": cfg.llm_tool_mode,
+                "uses_native_tools": self._uses_native_tools(cfg),
                 "temperature": (
-                    pers.default_temperature
-                    if pers.default_temperature is not None
+                    char.default_temperature
+                    if char.default_temperature is not None
                     else cfg.temperature
                 ),
                 "max_tokens": (
-                    pers.default_max_tokens
-                    if pers.default_max_tokens is not None
+                    char.default_max_tokens
+                    if char.default_max_tokens is not None
                     else cfg.max_tokens
                 ),
                 "context_window": cfg.context_window,
@@ -170,6 +263,15 @@ class HubManager:
                 "global_paused": cfg.global_paused,
             },
         }
+
+    def _uses_native_tools(self, cfg: HubConfig) -> bool:
+        if cfg.llm_tool_mode == "native":
+            return True
+        if cfg.llm_tool_mode == "json_prompt":
+            return False
+        hint = self._model_hint(cfg) if self._model_hint else cfg.llm_model.strip()
+        fmt = resolve_format_mode(cfg.llm_format_mode, hint)
+        return fmt != "gemma_strict" and (cfg.llm_format_mode != "auto" or bool(hint))
 
     # ------------------------------------------------------------------
     # Spoke Control WebSocket Handler
@@ -217,27 +319,19 @@ class HubManager:
 
         # Re-hydrate active assignment if machine reconnected mid-team
         if active_asg:
+            if active_asg.agent_state == "offline":
+                await self.db.update_assignment_state(active_asg.id, "idle")
             bundle = await self.build_assignment_bundle(active_asg.id)
             if bundle:
                 await self.send_frame(
                     machine.id, {"type": "assign", "bundle": bundle}
                 )
                 team = await self.db.get_team(active_asg.team_id)
-                if team and team.status == "active" and not cfg.global_paused:
-                    unread = await self.db.list_chat_messages(
-                        team.id, after_team_seq=active_asg.last_chat_seq
-                    )
-                    if unread or active_asg.last_chat_seq == 0:
-                        await self.send_frame(
-                            machine.id,
-                            {
-                                "type": "wake",
-                                "assignment_id": active_asg.id,
-                                "reason": "reconnect_sync",
-                                "priority": "normal",
-                                "messages": [m.model_dump() for m in unread],
-                            },
-                        )
+                started = await self.db.has_worked(active_asg.id)
+                if team and not started and (team.goal or not team.config.solo):
+                    await self._wake(active_asg, "reconnect_sync")
+                else:
+                    await self.wake_for_unread(active_asg)
 
         try:
             while True:
@@ -257,7 +351,7 @@ class HubManager:
             if self._connections.get(machine.id) is ws:
                 self._connections.pop(machine.id, None)
                 await self.db.set_machine_status(machine.id, "offline")
-                await self.scheduler.release_machine_turns(machine.id)
+                await self.scheduler.release_machine_turns(machine.id, keep_queued=True)
                 asg = await self.db.get_active_assignment_for_machine(machine.id)
                 if asg:
                     await self.db.update_assignment_state(asg.id, "offline")
@@ -307,13 +401,8 @@ class HubManager:
         elif mtype == "state_update":
             asg_id = msg.get("assignment_id")
             state = msg.get("agent_state") or "idle"
-            last_seq = msg.get("last_chat_seq")
             if asg_id:
-                await self.db.update_assignment_state(
-                    asg_id,
-                    state,
-                    last_chat_seq=int(last_seq) if last_seq is not None else None,
-                )
+                await self.db.update_assignment_state(asg_id, state)
                 asg = await self.db.get_assignment(asg_id)
                 if asg:
                     self.event_bus.publish(
@@ -327,6 +416,9 @@ class HubManager:
                             "detail": msg.get("detail", ""),
                         },
                     )
+        elif mtype == "unassigned":  # everything it did before leaving came first
+            if left := self._farewells.get(str(msg.get("assignment_id"))):
+                left.set()
         elif mtype == "event":
             ev = await self.db.insert_agent_event(
                 machine_id=machine_id,
@@ -337,61 +429,161 @@ class HubManager:
                 payload=msg.get("payload") if isinstance(msg.get("payload"), dict) else {},
             )
             self.event_bus.publish("agent_event", ev.model_dump())
-        elif mtype == "turn_release":
-            turn_id = msg.get("turn_id")
-            if turn_id:
-                await self.scheduler.release_turn(str(turn_id))
+
+    # ------------------------------------------------------------------
+    # Turns & Wakeups
+    # ------------------------------------------------------------------
+
+    async def _wake(
+        self,
+        asg: TeamAssignment,
+        reason: str,
+        *,
+        priority: str = "normal",
+        note: str = "",
+    ) -> bool:
+        """Ask a Spoke to start a turn, if its team is running.
+
+        "high" gets past the Spoke's limit on replies without tool use. It never moves
+        anyone up the GPU queue.
+        """
+        team = await self.db.get_team(asg.team_id)
+        if not team or team.status != "active" or (await self.db.get_config()).global_paused:
+            return False
+        return await self.send_frame(
+            asg.machine_id,
+            {
+                "type": "wake",
+                "assignment_id": asg.id,
+                "reason": reason,
+                "priority": priority,
+                "note": note,
+            },
+        )
+
+    async def wake_for_unread(self, asg: TeamAssignment) -> None:
+        """Wake a machine-bound character if something it hasn't read calls for it."""
+        if not self.is_connected(asg.machine_id):
+            return
+        team = await self.db.get_team(asg.team_id)
+        if team and (wake := await self.inbox.wake_for(asg, team)):
+            await self._wake(asg, wake[1], priority=wake[0])
+
+    async def wake_character(self, character_id: str) -> None:
+        if asg := await self.db.get_active_assignment_for_character(character_id):
+            await self.wake_for_unread(asg)
+
+    async def wake_self(self, machine_id: str, note: str = "") -> bool:
+        """Wake a machine's own active assignment (e.g. from local cron/systemd)."""
+        asg = await self.db.get_active_assignment_for_machine(machine_id)
+        if not asg:
+            return False
+        return await self._wake(asg, "scheduled_wake", priority="normal", note=note.strip())
+
+    async def begin_step(self, machine_id: str, turn_id: str, ack: Any) -> dict[str, Any]:
+        """Wait for a Spoke's turn on the GPU, then hand it everything it hasn't read.
+
+        Messages are read only once the GPU is granted, so they are current however long
+        the queue was. "wait" means ask again (the turn keeps its place); "stop" means
+        this character should not be working now.
+        """
+        asg = await self.db.get_active_assignment_for_machine(machine_id)
+        if not asg:
+            return {"status": "stop"}
+        await self.inbox.acknowledge(asg, ack)
+        team = await self.db.get_team(asg.team_id)
+        cfg = await self.db.get_config()
+        if not team or team.status != "active" or cfg.global_paused:
+            await self.scheduler.release_turn(turn_id)
+            return {"status": "stop"}
+        try:
+            granted = await self.scheduler.request_turn(
+                turn_id=turn_id,
+                machine_id=machine_id,
+                team_id=team.id,
+                assignment_id=asg.id,
+                callsign=asg.callsign,
+                timeout=TURN_POLL_SECONDS,
+            )
+        except TurnCancelled:
+            return {"status": "wait"}
+        if not granted:
+            return {"status": "wait"}
+        # About a fifth of the context window, at four characters per token
+        budget = int(cfg.context_window * 4 * 0.2)
+        return {"status": "go", "inbox": await self.inbox.take(asg, team, max_chars=budget)}
+
+    async def send_chat(self, machine_id: str, content: str, channel: str = "") -> dict[str, Any]:
+        """Post for an agent. Problems come back as text the agent can act on."""
+        asg = await self.db.get_active_assignment_for_machine(machine_id)
+        team = await self.db.get_team(asg.team_id) if asg else None
+        if not asg or not team:
+            return {"ok": False, "error": "You are no longer assigned to a team"}
+        channel = channel.strip()
+        if channel.lower().lstrip("#") in ("team", HUB_CHAT) and not team.mm_channel_id:
+            channel = ""
+        if channel or team.mm_channel_id or team.config.solo:
+            try:
+                return {"ok": True, "posted_to": await self.chat.send(asg, team, content, channel)}
+            except (ChatTargetError, MattermostError) as exc:
+                return {"ok": False, "error": str(exc)}
+        await self.post_chat_message(
+            team_id=team.id,
+            sender_type="agent",
+            sender_name=asg.callsign,
+            content=content,
+            assignment_id=asg.id,
+            machine_id=machine_id,
+        )
+        return {"ok": True, "posted_to": HUB_CHAT}
 
     # ------------------------------------------------------------------
     # Team Lifecycle & Topology Updates
     # ------------------------------------------------------------------
 
     async def _broadcast_topology(self, team_id: str) -> None:
+        team = await self.db.get_team(team_id)
+        if not team:
+            return
         members = await self.db.list_team_assignments(team_id, active_only=True)
         for member in members:
-            topology = [
-                {
-                    "assignment_id": m.id,
-                    "callsign": m.callsign,
-                    "personality_name": m.personality_name,
-                    "personality_role": m.personality_role,
-                    "machine_id": m.machine_id,
-                    "machine_hostname": m.machine_hostname,
-                    "machine_label": m.machine_label,
-                    "machine_description": m.machine_description,
-                    "machine_status": m.machine_status,
-                    "local_note": m.local_note,
-                    "is_self": m.id == member.id,
-                }
-                for m in members
-            ]
             await self.send_frame(
                 member.machine_id,
                 {
                     "type": "topology_update",
                     "team_id": team_id,
-                    "topology": topology,
+                    "topology": self._topology(members, team, member.id),
                 },
             )
+
+    async def refresh_team(self, team_id: str) -> None:
+        """Have members rebuild their prompt, e.g. after the team moved to Mattermost."""
+        for member in await self.db.list_team_assignments(team_id):
+            await self.send_frame(member.machine_id, {"type": "refresh"})
 
     async def assign_machine_to_team(
         self,
         *,
         team_id: str,
         machine_id: str,
-        personality_id: str,
+        character_id: str,
         callsign: str = "",
         local_note: str = "",
+        reports_to_character_id: str | None = None,
+        report_channel_id: str = "",
     ) -> TeamAssignment:
         asg = await self.db.create_assignment(
             team_id=team_id,
             machine_id=machine_id,
-            personality_id=personality_id,
+            character_id=character_id,
             callsign=callsign,
             local_note=local_note,
+            reports_to_character_id=reports_to_character_id,
+            report_channel_id=report_channel_id,
         )
         if self.is_connected(machine_id):
             await self.db.set_machine_status(machine_id, "busy")
+            asg.machine_status = "busy"
         self.event_bus.publish("assignment_created", asg.model_dump())
 
         bundle = await self.build_assignment_bundle(asg.id)
@@ -399,22 +591,13 @@ class HubManager:
             await self.send_frame(machine_id, {"type": "assign", "bundle": bundle})
         await self._broadcast_topology(team_id)
 
-        team = await self.db.get_team(team_id)
-        cfg = await self.db.get_config()
-        if team and team.status == "active" and not cfg.global_paused:
-            await self.send_frame(
-                machine_id,
-                {
-                    "type": "wake",
-                    "assignment_id": asg.id,
-                    "reason": "assigned_to_active_team",
-                    "priority": "normal",
-                    "messages": [],
-                },
-            )
+        await self._wake(asg, "assigned_to_active_team")
         return asg
 
-    async def unassign_member(self, assignment_id: str) -> TeamAssignment | None:
+    async def unassign_member(
+        self, assignment_id: str, *, collect_activity: bool = False
+    ) -> TeamAssignment | None:
+        """Free a machine. `collect_activity` waits until its last events have arrived."""
         asg = await self.db.get_assignment(assignment_id)
         if not asg:
             return None
@@ -422,10 +605,19 @@ class HubManager:
         await self.scheduler.release_machine_turns(asg.machine_id)
         if self.is_connected(asg.machine_id):
             await self.db.set_machine_status(asg.machine_id, "online")
-            await self.send_frame(
-                asg.machine_id,
-                {"type": "unassign", "assignment_id": assignment_id},
-            )
+            left = self._farewells.setdefault(assignment_id, asyncio.Event())
+            try:
+                sent = await self.send_frame(
+                    asg.machine_id,
+                    {"type": "unassign", "assignment_id": assignment_id},
+                )
+                if sent and collect_activity:
+                    async with asyncio.timeout(FAREWELL_SECONDS):
+                        await left.wait()
+            except TimeoutError:
+                pass  # an older Spoke, or one that just dropped off
+            finally:
+                self._farewells.pop(assignment_id, None)
         await self._broadcast_topology(asg.team_id)
         self.event_bus.publish(
             "assignment_removed",
@@ -437,49 +629,35 @@ class HubManager:
         )
         return updated
 
-    async def start_team(self, team_id: str) -> None:
+    async def start_team(self, team_id: str, *, wake: bool = True) -> None:
         team = await self.db.get_team(team_id)
         if not team:
             raise ValueError(f"Team {team_id} not found")
         await self.db.set_team_status(team_id, "active")
 
         existing_chat = await self.db.list_chat_messages(team_id, limit=1)
-        kickoff_msg: ChatMessage | None = None
-        if not existing_chat:
+        if not existing_chat and not team.mm_channel_id and not team.config.solo:
             kickoff_text = (
                 f"Team '{team.name}' activated. Mission: {team.goal}"
                 if team.goal
                 else f"Team '{team.name}' activated."
             )
-            kickoff_msg = await self.db.append_chat_message(
+            kickoff = await self.db.append_chat_message(
                 team_id=team_id,
                 sender_type="system",
                 sender_name="hub",
                 content=kickoff_text,
             )
-            self.event_bus.publish("chat_message", kickoff_msg.model_dump())
+            self.event_bus.publish("chat_message", kickoff.model_dump())
 
-        cfg = await self.db.get_config()
-        members = await self.db.list_team_assignments(team_id, active_only=True)
-        for m in members:
-            if not self.is_connected(m.machine_id):
-                continue
+        for m in await self.db.list_team_assignments(team_id, active_only=True):
             bundle = await self.build_assignment_bundle(m.id)
             if bundle:
                 await self.send_frame(
                     m.machine_id, {"type": "assign", "bundle": bundle}
                 )
-            if not cfg.global_paused:
-                await self.send_frame(
-                    m.machine_id,
-                    {
-                        "type": "wake",
-                        "assignment_id": m.id,
-                        "reason": "team_start",
-                        "priority": "normal",
-                        "messages": [kickoff_msg.model_dump()] if kickoff_msg else [],
-                    },
-                )
+            if wake:
+                await self._wake(m, "team_start")
         self.event_bus.publish("team_status", {"team_id": team_id, "status": "active"})
 
     async def pause_team(self, team_id: str) -> None:
@@ -519,27 +697,20 @@ class HubManager:
         asg = await self.db.get_assignment(assignment_id)
         if not asg or asg.status != "active":
             return False
-        msgs: list[dict[str, Any]] = []
-        if note.strip():
+        note = note.strip()
+        team = await self.db.get_team(asg.team_id)
+        if note and team and not team.mm_channel_id and not team.config.solo:
+            # Everyone sees it in the Hub's team chat, so it needs no separate note
             chat = await self.db.append_chat_message(
                 team_id=asg.team_id,
                 sender_type="operator",
                 sender_name="operator",
-                content=f"@{asg.callsign} {note.strip()}",
+                content=f"@{asg.callsign} {note}",
                 mentions=[asg.callsign],
             )
             self.event_bus.publish("chat_message", chat.model_dump())
-            msgs.append(chat.model_dump())
-        return await self.send_frame(
-            asg.machine_id,
-            {
-                "type": "wake",
-                "assignment_id": asg.id,
-                "reason": "operator_nudge",
-                "priority": "high",
-                "messages": msgs,
-            },
-        )
+            note = ""
+        return await self._wake(asg, "operator_nudge", priority="high", note=note)
 
     # ------------------------------------------------------------------
     # Team Chat Routing (<swarm>)
@@ -567,49 +738,13 @@ class HubManager:
         )
         if assignment_id:
             await self.db.update_assignment_state(
-                assignment_id, "running_tool", last_chat_seq=msg.team_seq
+                assignment_id, "running_tool"
             )
         self.event_bus.publish("chat_message", msg.model_dump())
 
-        team = await self.db.get_team(team_id)
-        cfg = await self.db.get_config()
-        if not team or team.status != "active" or cfg.global_paused:
-            return msg
-
-        mentions_lower = {m.lower() for m in mentions}
-        is_operator = sender_type == "operator"
-        members = await self.db.list_team_assignments(team_id, active_only=True)
-
-        for member in members:
-            if assignment_id and member.id == assignment_id:
-                continue
-            if not self.is_connected(member.machine_id):
-                continue
-
-            directly_mentioned = member.callsign.lower() in mentions_lower
-            if directly_mentioned or is_operator:
-                priority = "high"
-                should_wake = True
-                reason = "mention" if directly_mentioned else "operator_message"
-            else:
-                priority = "normal"
-                # Agents that explicitly marked themselves "done" only wake on @mention or operator
-                should_wake = (
-                    team.config.auto_wake_on_chat and member.agent_state != "done"
-                )
-                reason = "new_chat"
-
-            if should_wake:
-                await self.send_frame(
-                    member.machine_id,
-                    {
-                        "type": "wake",
-                        "assignment_id": member.id,
-                        "reason": reason,
-                        "priority": priority,
-                        "messages": [msg.model_dump()],
-                    },
-                )
+        for member in await self.db.list_team_assignments(team_id, active_only=True):
+            if member.id != assignment_id:
+                await self.wake_for_unread(member)
         return msg
 
     async def set_global_paused(self, paused: bool) -> None:
@@ -624,4 +759,8 @@ class HubManager:
         await self.broadcast_all_spokes(
             {"type": "pause" if paused else "resume", "global": True}
         )
+        if not paused:  # anything said during the pause is still unread
+            for machine_id in self.connected_machine_ids():
+                if asg := await self.db.get_active_assignment_for_machine(machine_id):
+                    await self.wake_for_unread(asg)
         self.event_bus.publish("global_paused", {"paused": paused})
